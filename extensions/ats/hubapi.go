@@ -232,7 +232,7 @@ func sessionPath(machineID, sessionID string) string {
 	return "/api/v1/sessions/" + url.PathEscape(machineID) + "/" + url.PathEscape(sessionID)
 }
 
-// LastReply 返回本轮展示用的回复和单独发送的 closeout 尾部。列表截断的消息会读取完整条目。
+// LastReply returns the display reply and any separate trailing closeout. It fetches the full text of clipped items.
 func (c *hubClient) LastReply(ctx context.Context, machineID, sessionID string) (text, trailingCloseout string, err error) {
 	var out struct {
 		Items []struct {
