@@ -12,7 +12,8 @@ type text struct {
 	recent, recentTime, totalTime, owned, library, wishlist, discounted string
 	search, sort, byPlaytime, byName, previous, next, showing, capped   string
 	noRecent, noGames, noMatches, missingGame, noWishes                 string
-	noPrice, priceUnchecked                                             string
+	noPrice, priceUnchecked, freeToPlay                                 string
+	inGameBadge, freeBadge, unpricedBadge, pricePendingBadge            string
 	achievements, noAchievements, unlocked, game, playing, unknown      string
 	minutes, hoursMinutes, discount, atLeast, stale                     string
 	qrHint, keyMode, keySignOut                                         string
@@ -21,21 +22,47 @@ type text struct {
 	states                                                              map[string]string
 	problems                                                            map[problem]string
 
-	recentNews, noRecentNews string
-	backlog                  backlogText
+	recentNews, noRecentNews, communityHub string
+	backlog                                backlogText
+	wishTarget                             wishlistTargetText
+	recap                                  recapText
+	memory                                 memoryText
 
 	inboxPrice, inboxGiveaway, inboxRelease, inboxDemo, inboxRoundup string
 	inboxGiveawayHint, inboxReleaseHint, inboxDemoHint               string
 	inboxThreshold, inboxTarget, inboxNewLow, inboxUnits, inboxTop   string
 }
 
+type recapText struct {
+	title, period, invalidArgs, noBaseline, window string
+	topGames, addedTime, newGames, annotations     string
+	progress, backlog, movedInto, consumption      string
+	periods                                        map[recapPeriod]string
+}
+
+type memoryText struct {
+	favorites, genres, backlog, annotations, playing, recent string
+	milestone, completed, achievements, hours, separator     string
+}
+
 type backlogText struct {
 	title, annotation, status, note, tags, unmarked, overlap         string
+	notePlaceholder, noteDetail, tagsPlaceholder, tagsDetail         string
+	invalidNote, invalidTags                                         string
 	save, clear, confirmClear, saved, cleared, accountChanged        string
 	activity                                                         map[string]string
 	statuses                                                         map[BacklogStatus]string
 	pickFamiliar, pickRecent, pickTime, pickPlaying, pickQueued      string
 	pickPaused, pickUnplayed, pickTried, pickLongTerm, pickCompleted string
+}
+
+type wishlistTargetText struct {
+	detailTitle, marketOverview, currentPrice, observedLow, noHistory string
+	regionCurrency, viewInStore, comingSoon, unreleasedHint, unpriced string
+	wasPriceDiscount, sectionTitle, description, legacyHint           string
+	priceLabel, placeholder, inputDetail, save, clear, confirmClear   string
+	savedToast, cleared, invalidPrice, accountChanged                 string
+	rowHint, metBadge, metBannerTitle, metBannerDetail                string
 }
 
 func (t *backlogText) bucketTitle(bucket string) string {
@@ -56,10 +83,56 @@ var english = text{
 	previous: "Previous", next: "Next", showing: "%d–%d of %d", capped: "This snapshot includes %d of %d titles.",
 	noRecent: "No games played in the last two weeks.", noGames: "No owned games are visible.", noMatches: "No games match this search.",
 	missingGame: "This game is unavailable in the current list.",
-	noWishes:    "The wishlist is empty.", noPrice: "No price listed in this region.", priceUnchecked: "Price unavailable.",
+	noWishes:    "The wishlist is empty.", noPrice: "No price listed in this region.", priceUnchecked: "Price unavailable.", freeToPlay: "Free to play",
+	inGameBadge: "In game", freeBadge: "Free", unpricedBadge: "Unpriced", pricePendingBadge: "Pending",
 	achievements: "Achievements", noAchievements: "Steam lists no achievements for this game.", unlocked: "%d of %d unlocked",
 	game: "App %d", playing: "Playing %s", unknown: "Status unavailable",
 	recentNews: "Recent official updates", noRecentNews: "No recent official game updates were found.",
+	communityHub: "Steam Community Hub",
+	wishTarget: wishlistTargetText{
+		detailTitle:      "Wishlist game",
+		marketOverview:   "Price & store info",
+		currentPrice:     "Current price",
+		observedLow:      "Observed local low",
+		noHistory:        "No local history",
+		regionCurrency:   "Store region / currency",
+		viewInStore:      "View in Steam Store",
+		comingSoon:       "Coming soon",
+		unreleasedHint:   "Not yet released; you can preset a target price",
+		unpriced:         "No price listed",
+		wasPriceDiscount: "Was %s · %d%% off",
+		sectionTitle:     "Target price alert",
+		description:      "When the Steam Store price drops to or below this amount, you will receive a notification if Steam Inbox wishlist alerts are enabled. If the current price already meets your target, it is highlighted immediately here.",
+		legacyHint:       "Currently loaded from legacy settings; saving stores it locally for this account.",
+		priceLabel:       "Target alert price (%s)",
+		placeholder:      "e.g. 99 or 19.99",
+		inputDetail:      "Enter a positive amount in %s (up to two decimal places).",
+		save:             "Save target price",
+		clear:            "Clear target price",
+		confirmClear:     "Remove the target price alert for this wishlist game?",
+		savedToast:       "Target price saved (≤ %s).",
+		cleared:          "Target price cleared.",
+		invalidPrice:     "Enter a positive target price with at most two decimal places (for example, 99 or 19.99).",
+		accountChanged:   "Your Steam account changed. Reopen this game to update its target price.",
+		rowHint:          "Target ≤ %s",
+		metBadge:         "Target met",
+		metBannerTitle:   "Target price reached",
+		metBannerDetail:  "Current Steam Store price is at or below your target (%s).",
+	},
+	recap: recapText{
+		title: "Playtime recap", period: "Period", invalidArgs: "Use month, quarter, year or all, with top_n from 1 to 20.",
+		noBaseline: "This period needs a start snapshot. Open the recap on another day to track playtime changes automatically.",
+		window:     "Observed %s through %s (UTC).", topGames: "Most played in this period", addedTime: "Playtime added", newGames: "New in library",
+		annotations: "Current local annotations", progress: "Backlog progress", backlog: "Backlog", movedInto: "%d moved in", consumption: "Backlog started or completed",
+		periods: map[recapPeriod]string{recapMonth: "Monthly", recapQuarter: "Quarterly", recapYear: "Yearly", recapAll: "All observed history"},
+	},
+	memory: memoryText{
+		favorites: "Most-played Steam games include %s.", genres: "Frequently played Steam genres include %s, based on available Store details.",
+		backlog:     "Visible Steam library has %d waiting or paused, %d marked playing, %d completed, and %d dropped.",
+		annotations: "Local Steam annotations mark %d waiting or paused, %d playing, %d completed, and %d dropped.",
+		playing:     "Currently working through %s on Steam.", recent: "Recently played %s on Steam.",
+		milestone: "Steam milestone for %s (%s).", completed: "marked completed", achievements: "%d/%d achievements unlocked", hours: "%d h played", separator: ", ",
+	},
 	inboxPrice: "Wishlist price alert", inboxGiveaway: "100% off", inboxRelease: "Released on Steam", inboxDemo: "Demo available",
 	inboxRoundup: "Top wishlist deals", inboxGiveawayHint: "Check the Steam Store page to claim this limited-time offer.",
 	inboxReleaseHint: "This wishlist game has launched. Open its Steam Store page for details.", inboxDemoHint: "Open the Steam Store page to try the free demo.",
@@ -77,32 +150,34 @@ var english = text{
 		"snooze": "Snoozing", "looking_to_trade": "Looking to trade", "looking_to_play": "Looking to play", "invisible": "Invisible",
 	},
 	problems: map[problem]string{
-		problemSetup:              "Enter your Steam player ID and Web API key in Settings › Extensions › Steam.",
-		problemInvalidID:          "Steam could not find this player. Check the SteamID64 or profile vanity name.",
-		problemCountry:            "Enter an assigned two-letter ISO 3166-1 country code for the Steam Store.",
-		problemMode:               "Choose Steam Mobile QR or Web API key in Steam's extension settings.",
-		problemKey:                "Steam rejected the Web API key. Check the saved secret in Settings › Extensions › Steam.",
-		problemPrivate:            "This Steam profile is private. Make the profile public to see its activity.",
-		problemProfileUnavailable: "Steam did not share this player's profile.",
-		problemGameDetails:        "Steam did not share these games. Availability depends on the sign-in method and Steam privacy settings.",
-		problemAchievements:       "Steam did not share achievement progress. Availability depends on Steam privacy settings and whether the game supports achievements.",
-		problemWishlist:           "Steam did not share a wishlist. It may be private, empty or unavailable.",
-		problemMissing:            "Steam did not return this item for the selected Store country.",
-		problemRateLimited:        "Steam is rate limiting requests. Try again in a moment.",
-		problemTimeout:            "Steam took too long to respond. Try again in a moment.",
-		problemNetwork:            "Steam is temporarily unavailable. Try again in a moment.",
-		problemResponse:           "Steam returned an unexpected response. Try again in a moment.",
-		problemCanceled:           "The Steam request was canceled.",
-		problemAuthRequired:       "Sign in with the Steam Mobile App in Settings › Extensions › Steam.",
-		problemAuthPending:        "Scan the QR code and approve the sign-in on your phone.",
-		problemAuthRefused:        "Steam ended the sign-in request. Start a new QR sign-in.",
-		problemAuthTimeout:        "The Steam QR sign-in expired. Start a new QR sign-in.",
-		problemAuthExpired:        "Your Steam sign-in expired. Scan a new QR code to sign in again.",
-		problemAuthLoad:           "Persona could not restore the saved Steam sign-in. Sign in with a new QR code.",
-		problemAuthSave:           "Persona could not save the Steam sign-in. Try again when the Hub's secret store is available.",
-		problemAuthDelete:         "Persona could not delete the saved Steam sign-in. Try signing out again.",
-		problemAuthClearing:       "Persona is clearing the saved Steam sign-in. Try again in a moment.",
-		problemBacklogStore:       "Persona could not access your local Steam backlog.",
+		problemSetup:               "Enter your Steam player ID and Web API key in Settings › Extensions › Steam.",
+		problemInvalidID:           "Steam could not find this player. Check the SteamID64 or profile vanity name.",
+		problemCountry:             "Leave the Steam Store country blank or enter an assigned two-letter ISO 3166-1 code.",
+		problemMode:                "Choose Steam Mobile QR or Web API key in Steam's extension settings.",
+		problemKey:                 "Steam rejected the Web API key. Check the saved secret in Settings › Extensions › Steam.",
+		problemPrivate:             "This Steam profile is private. Make the profile public to see its activity.",
+		problemProfileUnavailable:  "Steam did not share this player's profile.",
+		problemGameDetails:         "Steam did not share these games. Availability depends on the sign-in method and Steam privacy settings.",
+		problemAchievements:        "Steam did not share achievement progress. Availability depends on Steam privacy settings and whether the game supports achievements.",
+		problemWishlist:            "Steam did not share a wishlist. It may be private, empty or unavailable.",
+		problemMissing:             "Steam did not return this item for the selected Store country.",
+		problemRateLimited:         "Steam is rate limiting requests. Try again in a moment.",
+		problemTimeout:             "Steam took too long to respond. Try again in a moment.",
+		problemNetwork:             "Steam is temporarily unavailable. Try again in a moment.",
+		problemResponse:            "Steam returned an unexpected response. Try again in a moment.",
+		problemCanceled:            "The Steam request was canceled.",
+		problemAuthRequired:        "Sign in with the Steam Mobile App in Settings › Extensions › Steam.",
+		problemAuthPending:         "Scan the QR code and approve the sign-in on your phone.",
+		problemAuthRefused:         "Steam ended the sign-in request. Start a new QR sign-in.",
+		problemAuthTimeout:         "The Steam QR sign-in expired. Start a new QR sign-in.",
+		problemAuthExpired:         "Your Steam sign-in expired. Scan a new QR code to sign in again.",
+		problemAuthLoad:            "Persona could not restore the saved Steam sign-in. Sign in with a new QR code.",
+		problemAuthSave:            "Persona could not save the Steam sign-in. Try again when the Hub's secret store is available.",
+		problemAuthDelete:          "Persona could not delete the saved Steam sign-in. Try signing out again.",
+		problemAuthClearing:        "Persona is clearing the saved Steam sign-in. Try again in a moment.",
+		problemBacklogStore:        "Persona could not access your local Steam backlog.",
+		problemWishlistTargetStore: "Persona could not access your local Steam wishlist target prices.",
+		problemRecapStore:          "Persona could not access your local playtime history.",
 
 		problemGlobalAchievements:     "Steam did not share global unlock rates for this game.",
 		problemAchievementSchema:      "Steam did not share this game's achievement names and hidden status.",
@@ -136,8 +211,14 @@ var english = text{
 	backlog: backlogText{
 		title: "Backlog & local progress", annotation: "Local backlog annotation", status: "Status",
 		note: "Note", tags: "Tags", unmarked: "No local annotation", overlap: "A game can count in more than one category.",
-		save: "Save status locally", clear: "Clear local annotation", confirmClear: "Clear this game's local status, note and tags?",
-		saved: "Local Steam status saved.", cleared: "Local Steam annotation cleared.",
+		notePlaceholder: "Write your progress notes or thoughts (up to 240 characters)",
+		noteDetail:      "Saved locally on this device (up to 240 characters).",
+		tagsPlaceholder: "e.g. solo, co-op, weekend",
+		tagsDetail:      "Separate multiple tags with commas or spaces (up to 8 tags, 32 characters each).",
+		invalidNote:     "Notes must be valid text of at most 240 characters.",
+		invalidTags:     "Use at most 8 tags, each up to 32 characters, separated by commas or spaces.",
+		save:            "Save annotation", clear: "Clear annotation", confirmClear: "Clear this game's local status, note and tags?",
+		saved: "Local Steam annotation saved.", cleared: "Local Steam annotation cleared.",
 		accountChanged: "Your Steam account changed. Reopen this game to edit its annotation.",
 		activity: map[string]string{
 			neverPlayed: "Never played", triedUnder2h: "Tried under 2 hours",
@@ -166,10 +247,56 @@ var chinese = text{
 	previous: "上一页", next: "下一页", showing: "第 %d–%d 项，共 %d 项", capped: "此快照包含 %d 款游戏，共 %d 款。",
 	noRecent: "近两周没有游玩记录。", noGames: "没有可见的游戏。", noMatches: "没有符合搜索条件的游戏。",
 	missingGame: "当前列表中没有这款游戏。",
-	noWishes:    "愿望单为空。", noPrice: "此地区没有挂牌价格。", priceUnchecked: "暂时无法获取价格。",
+	noWishes:    "愿望单为空。", noPrice: "此地区没有挂牌价格。", priceUnchecked: "暂时无法获取价格。", freeToPlay: "免费游玩",
+	inGameBadge: "正在游玩", freeBadge: "免费", unpricedBadge: "未定价", pricePendingBadge: "待查价",
 	achievements: "成就", noAchievements: "Steam 没有列出这款游戏的成就。", unlocked: "已解锁 %d / %d",
 	game: "应用 %d", playing: "游戏中 · %s", unknown: "状态不可用",
 	recentNews: "近期官方更新", noRecentNews: "暂未找到近期官方游戏更新。",
+	communityHub: "Steam 社区中心",
+	wishTarget: wishlistTargetText{
+		detailTitle:      "愿望单游戏详情",
+		marketOverview:   "价格与商店行情",
+		currentPrice:     "当前售价",
+		observedLow:      "本机观测最低价",
+		noHistory:        "暂无历史记录",
+		regionCurrency:   "商店区域 / 币种",
+		viewInStore:      "在 Steam 商店查看",
+		comingSoon:       "即将推出",
+		unreleasedHint:   "待发售，可提前预设目标价",
+		unpriced:         "暂无报价",
+		wasPriceDiscount: "原价 %s · 优惠 %d%%",
+		sectionTitle:     "目标价提醒",
+		description:      "当 Steam 商店售价降到该金额或以下时，若已开启收件箱愿望单提醒将收到通知；若当前售价已达标，也会在本页立即提示。",
+		legacyHint:       "当前沿用旧配置中的目标价，保存后将转为本机账号独立管理。",
+		priceLabel:       "目标提醒价格（%s）",
+		placeholder:      "例如 99 或 19.99",
+		inputDetail:      "直接输入 %s 正常金额（正数，最多两位小数）。",
+		save:             "保存目标价",
+		clear:            "清除目标价",
+		confirmClear:     "确认清除这款愿望单游戏的目标价提醒？",
+		savedToast:       "已保存目标价（≤ %s）。",
+		cleared:          "已清除目标价提醒。",
+		invalidPrice:     "请输入有效的正数金额（最多两位小数，例如 99 或 19.99）。",
+		accountChanged:   "Steam 账号已切换，请重新打开愿望单详情再修改目标价。",
+		rowHint:          "目标价 ≤ %s",
+		metBadge:         "已达目标价",
+		metBannerTitle:   "已达到目标价",
+		metBannerDetail:  "当前 Steam 商店售价已低于或等于你设定的目标价（%s）。",
+	},
+	recap: recapText{
+		title: "游玩复盘", period: "周期", invalidArgs: "请选择 month、quarter、year 或 all，top_n 可设为 1–20。",
+		noBaseline: "尚缺可对比的周期起点快照。改天再打开复盘，即可自动累计游玩增量。",
+		window:     "观测区间为 %s 至 %s（UTC）。", topGames: "周期内最常玩", addedTime: "新增游玩时长", newGames: "新入库游戏",
+		annotations: "当前本机标注", progress: "吃灰消化与进度", backlog: "待消化", movedInto: "%d 款移入", consumption: "吃灰消化率",
+		periods: map[recapPeriod]string{recapMonth: "月度", recapQuarter: "季度", recapYear: "年度", recapAll: "全部"},
+	},
+	memory: memoryText{
+		favorites: "Steam 最常玩的游戏包括 %s。", genres: "根据已有商店资料，Steam 常玩的游戏类型包括 %s。",
+		backlog:     "可见 Steam 游戏库中有 %d 款待玩或暂停、%d 款标注为正在推进、%d 款已通关、%d 款已搁置。",
+		annotations: "Steam 本机标注中有 %d 款待玩或暂停、%d 款正在推进、%d 款已通关、%d 款已搁置。",
+		playing:     "正在推进 Steam 游戏《%s》。", recent: "近两周玩过 Steam 游戏《%s》。",
+		milestone: "Steam 游戏《%s》的里程碑（%s）。", completed: "已标注通关", achievements: "已解锁 %d/%d 项成就", hours: "已玩 %d 小时", separator: "、",
+	},
 	inboxPrice: "愿望单价格提醒", inboxGiveaway: "喜加一", inboxRelease: "Steam 已发售", inboxDemo: "免费试玩已开放",
 	inboxRoundup: "愿望单大促精选", inboxGiveawayHint: "前往 Steam 商店页面查看并领取限时免费优惠。",
 	inboxReleaseHint: "这款愿望单游戏已发售，可前往 Steam 商店查看。", inboxDemoHint: "前往 Steam 商店页面下载免费试玩。",
@@ -187,32 +314,34 @@ var chinese = text{
 		"snooze": "暂离", "looking_to_trade": "想交易", "looking_to_play": "想玩游戏", "invisible": "隐身",
 	},
 	problems: map[problem]string{
-		problemSetup:              "请在「设置 › 扩展 › Steam」填写玩家标识和 Web API 密钥。",
-		problemInvalidID:          "Steam 未找到该玩家，请检查 SteamID64 或个人资料自定义名称。",
-		problemCountry:            "请填写有效的两位 ISO 3166-1 商店国家或地区代码。",
-		problemMode:               "请在 Steam 扩展设置中选择手机 App 扫码或 Web API 密钥。",
-		problemKey:                "Steam 拒绝了 Web API 密钥，请在「设置 › 扩展 › Steam」检查已保存的密钥。",
-		problemPrivate:            "此 Steam 个人资料为私密状态。公开资料后可查看游戏活动。",
-		problemProfileUnavailable: "Steam 未共享该玩家的个人资料。",
-		problemGameDetails:        "Steam 未共享这些游戏。可见范围取决于登录方式和 Steam 隐私设置。",
-		problemAchievements:       "Steam 未共享成就进度。可见范围取决于 Steam 隐私设置及游戏是否支持成就。",
-		problemWishlist:           "Steam 未共享愿望单。愿望单可能为私密、为空或暂不可访问。",
-		problemMissing:            "Steam 未返回所选商店地区的此项目。",
-		problemRateLimited:        "Steam 正在限制请求频率，请稍后重试。",
-		problemTimeout:            "Steam 响应超时，请稍后重试。",
-		problemNetwork:            "Steam 暂时不可用，请稍后重试。",
-		problemResponse:           "Steam 返回了无法识别的数据，请稍后重试。",
-		problemCanceled:           "Steam 请求已取消。",
-		problemAuthRequired:       "请在「设置 › 扩展 › Steam」使用 Steam 手机 App 扫码登录。",
-		problemAuthPending:        "请扫描二维码，并在手机上批准登录。",
-		problemAuthRefused:        "Steam 已结束此次登录请求，请重新发起扫码登录。",
-		problemAuthTimeout:        "Steam 扫码登录已超时，请重新发起扫码登录。",
-		problemAuthExpired:        "Steam 登录已失效，请重新扫码登录。",
-		problemAuthLoad:           "Persona 无法恢复已保存的 Steam 登录，请重新扫码登录。",
-		problemAuthSave:           "Persona 无法保存 Steam 登录，请在 Hub 密钥存储可用后重试。",
-		problemAuthDelete:         "Persona 无法删除已保存的 Steam 登录，请重试登出。",
-		problemAuthClearing:       "Persona 正在清除已保存的 Steam 登录，请稍后重试。",
-		problemBacklogStore:       "Persona 无法访问本机 Steam 游戏标注。",
+		problemSetup:               "请在「设置 › 扩展 › Steam」填写玩家标识和 Web API 密钥。",
+		problemInvalidID:           "Steam 未找到该玩家，请检查 SteamID64 或个人资料自定义名称。",
+		problemCountry:             "请留空以自动识别 Steam 商店区域，或填写有效的两位 ISO 3166-1 国家代码。",
+		problemMode:                "请在 Steam 扩展设置中选择手机 App 扫码或 Web API 密钥。",
+		problemKey:                 "Steam 拒绝了 Web API 密钥，请在「设置 › 扩展 › Steam」检查已保存的密钥。",
+		problemPrivate:             "此 Steam 个人资料为私密状态。公开资料后可查看游戏活动。",
+		problemProfileUnavailable:  "Steam 未共享该玩家的个人资料。",
+		problemGameDetails:         "Steam 未共享这些游戏。可见范围取决于登录方式和 Steam 隐私设置。",
+		problemAchievements:        "Steam 未共享成就进度。可见范围取决于 Steam 隐私设置及游戏是否支持成就。",
+		problemWishlist:            "Steam 未共享愿望单。愿望单可能为私密、为空或暂不可访问。",
+		problemMissing:             "Steam 未返回所选商店地区的此项目。",
+		problemRateLimited:         "Steam 正在限制请求频率，请稍后重试。",
+		problemTimeout:             "Steam 响应超时，请稍后重试。",
+		problemNetwork:             "Steam 暂时不可用，请稍后重试。",
+		problemResponse:            "Steam 返回了无法识别的数据，请稍后重试。",
+		problemCanceled:            "Steam 请求已取消。",
+		problemAuthRequired:        "请在「设置 › 扩展 › Steam」使用 Steam 手机 App 扫码登录。",
+		problemAuthPending:         "请扫描二维码，并在手机上批准登录。",
+		problemAuthRefused:         "Steam 已结束此次登录请求，请重新发起扫码登录。",
+		problemAuthTimeout:         "Steam 扫码登录已超时，请重新发起扫码登录。",
+		problemAuthExpired:         "Steam 登录已失效，请重新扫码登录。",
+		problemAuthLoad:            "Persona 无法恢复已保存的 Steam 登录，请重新扫码登录。",
+		problemAuthSave:            "Persona 无法保存 Steam 登录，请在 Hub 密钥存储可用后重试。",
+		problemAuthDelete:          "Persona 无法删除已保存的 Steam 登录，请重试登出。",
+		problemAuthClearing:        "Persona 正在清除已保存的 Steam 登录，请稍后重试。",
+		problemBacklogStore:        "Persona 无法访问本机 Steam 游戏标注。",
+		problemWishlistTargetStore: "Persona 无法访问本机 Steam 愿望单目标价。",
+		problemRecapStore:          "Persona 无法访问本机 Steam 游玩历史。",
 
 		problemGlobalAchievements:     "Steam 未共享这款游戏的全球成就达成率。",
 		problemAchievementSchema:      "Steam 未共享这款游戏的成就名称和隐藏状态。",
@@ -245,9 +374,15 @@ var chinese = text{
 	},
 	backlog: backlogText{
 		title: "吃灰盘点与标注", annotation: "本机游戏标注", status: "游玩状态",
-		note: "备注", tags: "标签", unmarked: "暂无本机标注", overlap: "同一款游戏可能计入多个分类。",
-		save: "保存到本机", clear: "清除本机标注", confirmClear: "清除这款游戏的本机状态、备注和标签？",
-		saved: "已保存本机 Steam 游戏状态。", cleared: "已清除本机 Steam 游戏标注。",
+		note: "个人备注", tags: "自定义标签", unmarked: "暂无本机标注", overlap: "同一款游戏可能计入多个分类。",
+		notePlaceholder: "记录游玩进度、攻略心得或下次打开提醒（最多 240 字）",
+		noteDetail:      "仅保存在本机，最多 240 字。",
+		tagsPlaceholder: "例如：RPG, 联机, 周末短局",
+		tagsDetail:      "支持中英文逗号或空格分隔多个标签，最多 8 个、每个最多 32 字，保存时自动去重。",
+		invalidNote:     "个人备注需为有效文本且不超过 240 字。",
+		invalidTags:     "最多填写 8 个标签，每个不超过 32 字（用逗号或空格分隔）。",
+		save:            "保存标注", clear: "清除标注", confirmClear: "清除这款游戏的本机状态、备注和标签？",
+		saved: "已保存本机 Steam 游戏标注。", cleared: "已清除本机 Steam 游戏标注。",
 		accountChanged: "Steam 账号已切换，请重新打开游戏详情再编辑标注。",
 		activity: map[string]string{
 			neverPlayed: "从未打开", triedUnder2h: "试水不足 2 小时",

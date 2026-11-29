@@ -44,12 +44,14 @@ func (p problem) temporary() bool {
 }
 
 type player struct {
-	SteamID string `json:"steam_id"`
-	Name    string `json:"name"`
-	Public  bool   `json:"public"`
-	State   string `json:"state"`
-	Playing string `json:"playing,omitempty"`
-	PlayApp uint32 `json:"playing_appid,omitempty"`
+	SteamID        string  `json:"steam_id"`
+	Name           string  `json:"name"`
+	Public         bool    `json:"public"`
+	State          string  `json:"state"`
+	Playing        string  `json:"playing,omitempty"`
+	PlayApp        uint32  `json:"playing_appid,omitempty"`
+	ProfileCountry *string `json:"loccountrycode,omitempty"`
+	AvatarHash     string  `json:"avatar_hash,omitempty"`
 }
 
 type game struct {
@@ -84,14 +86,16 @@ type wishItem struct {
 	AppID        uint32      `json:"appid"`
 	Priority     uint32      `json:"priority"`
 	Name         string      `json:"name,omitempty"`
+	IsFree       bool        `json:"is_free,omitempty"`
 	PriceChecked bool        `json:"price_checked"`
 	Price        *storePrice `json:"price,omitempty"`
 }
 
 type wishList struct {
-	Items      []wishItem `json:"items"`
-	Total      int        `json:"total"`
-	Checked    int        `json:"prices_checked"`
-	Discounted int        `json:"discounted_count"`
-	store      map[uint32]wishlistStoreItem
+	Items      []wishItem            `json:"items"`
+	Total      int                   `json:"total"`
+	Checked    int                   `json:"prices_checked"`
+	Discounted int                   `json:"discounted_count"`
+	Artwork    map[uint32]appArtwork `json:"artwork,omitempty"`
+	store      map[uint32]storeBrowseItem
 }

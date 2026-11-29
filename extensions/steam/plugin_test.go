@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
+	"github.com/nwverse/persona-extensions/pluginkit"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -21,17 +23,30 @@ func TestManifestAndTranslations(t *testing.T) {
 	if err := wire.ValidateJSON("Manifest", manifest); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := pluginkit.CheckManifest(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := pluginkit.CheckStandardSettings(manifest); err != nil {
+		t.Fatal(err)
+	}
 	var m wire.Manifest
 	if err := json.Unmarshal(manifest, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.ID != extensionID || m.Version != version || m.Engines == nil || m.Engines.PluginProtocol != 1 ||
+	const release = "0.3.6"
+	if m.Version != release || version != release {
+		t.Fatalf("manifest version = %q, runtime version = %q, want %q", m.Version, version, release)
+	}
+	if m.ID != extensionID || m.Engines == nil || m.Engines.PluginProtocol != 1 ||
 		m.Icon != "" || len(m.Tags) != 0 || m.Permissions == nil ||
-		!slices.Equal(m.Permissions.Network, []string{apiHost, storeHost}) {
+		!slices.Equal(m.Permissions.Network, []string{apiHost, storeHost, assetCDNHost, avatarCDNHost}) {
 		t.Fatal("runtime manifest differs from the extension contract")
 	}
 	if m.Contributes == nil || len(m.Contributes.Connectors) != 1 || len(m.Contributes.UI) != 2 {
 		t.Fatal("missing contribution declarations")
+	}
+	if sources := m.Contributes.MemorySources; len(sources) != 1 || sources[0].ID != memorySourceID || sources[0].Name == "" {
+		t.Fatalf("invalid memory source contribution: %+v", sources)
 	}
 	c := m.Contributes.Connectors[0]
 	if c.ID != extensionID || !slices.Equal(c.Capabilities, []string{"status", "tools", "events", "inbox", "fallback"}) ||
@@ -41,7 +56,7 @@ func TestManifestAndTranslations(t *testing.T) {
 		t.Fatalf("connector %+v", c)
 	}
 	page, card := m.Contributes.UI[0], m.Contributes.UI[1]
-	if page.ID != extensionID || page.Placement != wire.PlacementNavPage || page.Icon != "chart" ||
+	if page.ID != extensionID || page.Placement != wire.PlacementNavPage || page.Icon != "play" ||
 		page.Group == nil || page.Group.ID != "personal" || page.Group.Title != "个人" ||
 		card.ID != summaryID || card.Placement != wire.PlacementOverviewCard || card.Opens != page.ID {
 		t.Fatal("navigation and card declarations do not match")
@@ -62,6 +77,28 @@ func TestManifestAndTranslations(t *testing.T) {
 		len(cfg.Required) != 0 || mode.Type != "string" || !slices.Equal(mode.Enum, []string{modeQR, modeWebAPIKey}) || mode.Default != nil {
 		t.Fatal("mode selection must preserve the runtime default and let both modes start")
 	}
+	var country struct {
+		Type    string          `json:"type"`
+		Enum    []string        `json:"enum"`
+		Default json.RawMessage `json:"default"`
+	}
+	if json.Unmarshal(cfg.Properties["country_code"], &country) != nil || country.Type != "string" || country.Default != nil {
+		t.Fatal("Store country must be an optional string without a default")
+	}
+	if len(country.Enum) == 0 || country.Enum[0] != "" || !slices.Equal(slices.Sorted(slices.Values(country.Enum[1:])), strings.Fields(isoCountries)) {
+		t.Fatal("Store country must offer automatic selection and continue accepting saved ISO codes")
+	}
+	var triggers struct {
+		Items struct {
+			Enum []string `json:"enum"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(cfg.Properties["wishlist_event_triggers"], &triggers) != nil || len(triggers.Items.Enum) == 0 {
+		t.Fatal("wishlist alert triggers must be an enum of string items")
+	}
+	if _, legacyPresent := cfg.Properties["wishlist_target_prices"]; legacyPresent {
+		t.Fatal("wishlist_target_prices should be removed from global extension configuration")
+	}
 
 	for _, lang := range []string{"en", "zh-Hans"} {
 		raw, err := os.ReadFile(filepath.Join("l10n", lang+".json"))
@@ -71,10 +108,13 @@ func TestManifestAndTranslations(t *testing.T) {
 		var translation struct {
 			Name          string
 			Description   string
-			Configuration map[string]struct{ Title, Description string }
-			Secrets       map[string]struct{ Title, Description string }
-			UI            map[string]string
-			Groups        map[string]string
+			Configuration map[string]struct {
+				Title, Description string
+				Choices            map[string]string
+			}
+			Secrets map[string]struct{ Title, Description string }
+			UI      map[string]string
+			Groups  map[string]string
 		}
 		if err := json.Unmarshal(raw, &translation); err != nil {
 			t.Fatal(err)
@@ -83,16 +123,43 @@ func TestManifestAndTranslations(t *testing.T) {
 			translation.UI[card.ID] == "" || translation.Groups[page.Group.ID] == "" {
 			t.Errorf("incomplete %s manifest translations", lang)
 		}
-		for _, key := range []string{"auth_mode", "steam_id", "country_code", "friends_radar_enabled", "discovery_tools_enabled", "discovery_max_results",
-			"inbox_events_enabled", "inbox_max_events_per_day", "sale_roundup_enabled", "wishlist_event_triggers", "wishlist_discount_threshold", "wishlist_target_prices"} {
+		for _, key := range []string{"auth_mode", "steam_id", "country_code", "friends_radar_enabled", "discovery_tools_enabled", "discovery_max_results", pluginkit.TriageRulesSetting,
+			"inbox_events_enabled", "inbox_max_events_per_day", "sale_roundup_enabled", "wishlist_event_triggers", "wishlist_discount_threshold"} {
 			if f := translation.Configuration[key]; f.Title == "" || f.Description == "" {
 				t.Errorf("missing %s translation for %s", lang, key)
 			}
+		}
+		countries := translation.Configuration["country_code"].Choices
+		if len(countries) != len(country.Enum) || countries[""] == "" {
+			t.Errorf("%s must localize every Store country, including automatic selection", lang)
+		}
+		for _, code := range country.Enum[1:] {
+			first, second, ok := strings.Cut(countries[code], " ("+code+" · ")
+			if !ok || !strings.HasSuffix(second, ")") || !bilingualCountryLabel(first, second, lang == "zh-Hans") {
+				t.Errorf("%s Store country %s must show both names and the ISO code", lang, code)
+			}
+		}
+		alerts := translation.Configuration["wishlist_event_triggers"].Choices
+		for _, trigger := range triggers.Items.Enum {
+			if label := alerts[trigger]; label == "" || label == trigger {
+				t.Errorf("missing %s label for the %s alert trigger", lang, trigger)
+			}
+		}
+		if _, legacyPresent := translation.Configuration["wishlist_target_prices"]; legacyPresent {
+			t.Errorf("%s translations still include removed wishlist_target_prices setting", lang)
 		}
 		if f := translation.Secrets[keyName]; f.Title == "" || f.Description == "" {
 			t.Errorf("missing %s secret translation", lang)
 		}
 	}
+}
+
+func bilingualCountryLabel(first, second string, chineseFirst bool) bool {
+	if !chineseFirst {
+		first, second = second, first
+	}
+	return strings.ContainsFunc(first, func(r rune) bool { return unicode.Is(unicode.Han, r) }) &&
+		strings.ContainsFunc(second, func(r rune) bool { return unicode.Is(unicode.Latin, r) })
 }
 
 func TestSetupAndProtocolConformance(t *testing.T) {
@@ -130,8 +197,8 @@ func TestSteamToolFeatureGateMatrix(t *testing.T) {
 				}
 				listed[tool.Name] = true
 			}
-			if !listed[wishlistDealsName] {
-				t.Fatal("the on-demand wishlist deals tool should always be listed")
+			if !listed[wishlistDealsName] || !listed[playtimeRecapName] {
+				t.Fatal("the on-demand wishlist deals and recap tools should always be listed")
 			}
 			for _, group := range []struct {
 				names    []string
@@ -253,7 +320,7 @@ func TestProtocolTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"steam_profile", "steam_recent_games", "steam_library", "steam_achievements", "steam_wishlist",
-		"steam_achievement_hunter", "steam_game_news", wishlistDealsName,
+		"steam_achievement_hunter", "steam_game_news", wishlistDealsName, playtimeRecapName,
 		"steam_backlog_summary", "steam_backlog_mark", "steam_tonight_pick",
 		"steam_store_tags", "steam_store_search", "steam_game_details"}
 	var names []string
@@ -315,26 +382,32 @@ func TestDeclarativeViews(t *testing.T) {
 	card := wire.UIParams{Contribution: summaryID, Size: wire.SizeCompact, Placement: wire.PlacementOverviewCard, UIVersion: 12, Locale: "zh-Hans-CN"}
 	v := viewAnswer(t, h, nav)
 	raw, _ := json.Marshal(v)
-	contains(t, string(raw), "Playing Synthetic Adventure", "2 h 10 min", "Fixture Pilot", "40% off", "$3.99")
+	contains(t, string(raw), "Playing Synthetic Adventure", "2 h 10 min", "Fixture Pilot", "-40%", "$3.99")
 	if len(v.Sections) != 5 || v.Sections[4].Title != english.backlog.title ||
-		v.Search == nil || v.Filter == nil || v.Sections[0].Items[1].Stats[1].Value != "3" {
-		t.Fatal("navigation is missing a section or a display control")
+		v.Search == nil || v.Filter == nil ||
+		v.Sections[0].Items[0].Type != wire.ComponentHeader || v.Sections[0].Items[0].Avatar == nil ||
+		v.Sections[0].Items[1].Stats[1].Value != "3" ||
+		v.Sections[1].Items[0].Type != wire.ComponentGrid || len(v.Sections[1].Items[0].Tiles) != 2 {
+		t.Fatal("navigation is missing a section or a visual display control")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "steam-cache-v1", "profile.json")); err != nil {
 		t.Fatalf("configured environment did not receive the persistent cache: %v", err)
 	}
 	v = act(t, h, nav, v, v.Search.Action.ID, map[string]string{"q": "rally"})
 	library := v.Sections[2]
-	if len(library.Items) != 1 || library.Items[0].Title != "Zeta Rally" {
-		t.Fatal("library search did not filter the displayed games")
+	if len(library.Items) != 1 || library.Items[0].Title != "Zeta Rally" || library.Items[0].Thumbnail == nil || library.Items[0].Thumbnail.Aspect != wire.ThumbnailAspectWide {
+		t.Fatal("library search did not filter the displayed games with wide thumbnails")
 	}
 	v = act(t, h, nav, v, v.Filter.Action.ID, map[string]string{"q": "", "order": sortName})
 	if v.Filter.Value != sortName || v.Sections[2].Items[0].Title != "Alpha Café" {
 		t.Fatal("library name sort was not applied")
 	}
 	fromLibrary := act(t, h, nav, v, v.Sections[2].Items[1].Action.ID, nil)
-	fromRecent := act(t, h, nav, v, v.Sections[1].Items[0].Action.ID, nil)
+	fromRecent := act(t, h, nav, v, v.Sections[1].Items[0].Tiles[0].Action.ID, nil)
 	for _, detail := range []wire.View{fromLibrary, fromRecent} {
+		if len(detail.Sections) != 3 || detail.Sections[0].Items[0].Type != wire.ComponentImage || detail.Sections[0].Items[0].Src == nil {
+			t.Fatal("game detail is missing the top hero artwork")
+		}
 		raw, _ := json.Marshal(detail)
 		contains(t, string(raw), "Synthetic Adventure", "2 of 3 unlocked", storeLink(firstApp))
 		back := act(t, h, nav, detail, "back", nil)
@@ -342,16 +415,20 @@ func TestDeclarativeViews(t *testing.T) {
 			t.Fatal("back lost the library state")
 		}
 	}
-	raw, _ = json.Marshal(viewAnswer(t, h, card))
+	summary := viewAnswer(t, h, card)
+	if summary.Sections[0].Items[0].Type != wire.ComponentRow || summary.Sections[0].Items[0].Avatar == nil {
+		t.Fatal("overview card is missing the player identity row with avatar")
+	}
+	raw, _ = json.Marshal(summary)
 	contains(t, string(raw), "游戏中", "近两周", "2 小时 10 分钟", "愿望单打折", `"value":"1"`)
 
 	// Warm the page's locale before testing a failed refresh of that snapshot.
 	viewAnswer(t, h, nav)
 	beforeRefresh := map[string]int{}
-	for _, path := range []string{playerPath, ownedPath, recentPath, wishlistPath, storePricesPath} {
+	for _, path := range []string{playerPath, ownedPath, recentPath, wishlistPath, storeBrowsePath} {
 		beforeRefresh[path] = f.hit(path)
 	}
-	f.reply(storePricesPath, 429, f.key)
+	f.reply(storeBrowsePath, 429, f.key)
 	v = act(t, h, nav, v, "refresh", nil)
 	raw, _ = json.Marshal(v)
 	contains(t, string(raw), "Showing cached data.", "rate limiting")
@@ -374,14 +451,15 @@ func TestWishlistRowShowsOnlyPositiveDiscount(t *testing.T) {
 	f := newFakeSteam(t, time.Second)
 	h := startTestHost(t, f, fixtureID, "", "")
 	for _, tc := range []struct{ locale, discount string }{
-		{"en-US", "40% off"},
-		{"zh-Hans", "优惠 40%"},
+		{"en-US", "-40%"},
+		{"zh-Hans", "-40%"},
 	} {
 		t.Run(tc.locale, func(t *testing.T) {
 			v := viewAnswer(t, h, wire.UIParams{Contribution: extensionID, Size: wire.SizeFull, Placement: wire.PlacementNavPage, UIVersion: 12, Locale: tc.locale})
 			rows := v.Sections[3].Items
-			if sale := rows[0]; sale.Value != "$3.99" || sale.Badge == nil || sale.Badge.Text != tc.discount {
-				t.Errorf("sale row should show the price and localized discount badge, got %q and %+v", sale.Value, sale.Badge)
+			if sale := rows[0]; sale.Value != "$3.99" || sale.Badge == nil || sale.Badge.Text != tc.discount || sale.Badge.Tone != wire.TonePositive ||
+				sale.Thumbnail == nil || sale.Thumbnail.Aspect != wire.ThumbnailAspectWide {
+				t.Errorf("sale row should show the price, green discount badge and wide thumbnail, got %q, %+v, %+v", sale.Value, sale.Badge, sale.Thumbnail)
 			}
 			if full := rows[1]; full.Value != "$6.99" || full.Subtitle != "" || full.Badge != nil {
 				t.Errorf("full-price row should show only the price, got %q, subtitle %q, and badge %+v", full.Value, full.Subtitle, full.Badge)
@@ -392,7 +470,8 @@ func TestWishlistRowShowsOnlyPositiveDiscount(t *testing.T) {
 
 func TestWishlistNamesFollowLocaleAndCacheScope(t *testing.T) {
 	f := newFakeSteam(t, time.Second)
-	f.handle(storeNamesPath, func(w http.ResponseWriter, r *http.Request) {
+	seedWishlistIDs(t, f, []wishItem{{AppID: firstApp}})
+	f.handle(storeBrowsePath, func(w http.ResponseWriter, r *http.Request) {
 		var query struct {
 			Context struct {
 				Language    string `json:"language"`
@@ -425,18 +504,18 @@ func TestWishlistNamesFollowLocaleAndCacheScope(t *testing.T) {
 		v := viewAnswer(t, h, wire.UIParams{Contribution: extensionID, Size: wire.SizeFull, Placement: wire.PlacementNavPage, UIVersion: 12, Locale: locale})
 		return v.Sections[3].Items[0].Title
 	}
-	if title := firstTitle(h, "ja-JP"); title != "Fixture Adventure" || f.hit(storeNamesPath) != 1 {
-		t.Fatalf("non-Chinese locale should reuse the English snapshot, got %q after %d requests", title, f.hit(storeNamesPath))
+	if title := firstTitle(h, "ja-JP"); title != "Fixture Adventure" || f.hit(storeBrowsePath) != 1 {
+		t.Fatalf("non-Chinese locale should reuse the English snapshot, got %q after %d requests", title, f.hit(storeBrowsePath))
 	}
-	if title := firstTitle(h, "zh-Hans"); title != "示例冒险" || f.hit(storeNamesPath) != 2 {
-		t.Fatalf("Chinese locale should fetch a localized snapshot, got %q after %d requests", title, f.hit(storeNamesPath))
+	if title := firstTitle(h, "zh-Hans"); title != "示例冒险" || f.hit(storeBrowsePath) != 2 {
+		t.Fatalf("Chinese locale should fetch a localized snapshot, got %q after %d requests", title, f.hit(storeBrowsePath))
 	}
 	h = startTestHost(t, f, fixtureID, "GB", dir)
-	if title := firstTitle(h, "zh_CN"); title != "示例冒险" || f.hit(storeNamesPath) != 2 {
-		t.Fatalf("Chinese locale variants should reuse the persisted snapshot, got %q after %d requests", title, f.hit(storeNamesPath))
+	if title := firstTitle(h, "zh_CN"); title != "示例冒险" || f.hit(storeBrowsePath) != 2 {
+		t.Fatalf("Chinese locale variants should reuse the persisted snapshot, got %q after %d requests", title, f.hit(storeBrowsePath))
 	}
 	contains(t, toolAnswer(t, h, "steam_wishlist", `{"limit":1}`), "Fixture Adventure")
-	if hits := f.hit(storeNamesPath); hits != 3 {
+	if hits := f.hit(storeBrowsePath); hits != 3 {
 		t.Fatalf("switching back to English should read the English name, got %d requests", hits)
 	}
 	f.reply(wishlistPath, http.StatusForbidden, "hidden")
@@ -472,14 +551,14 @@ func TestHiddenAndPartialReads(t *testing.T) {
 		contains(t, toolAnswer(t, h, "steam_wishlist", "{}"), `"available":false`, `"wishlist_unavailable"`)
 		contains(t, toolAnswer(t, h, "steam_recent_games", "{}"), `"available":true`, `"playtime_2weeks":130`)
 		contains(t, toolAnswer(t, h, "steam_achievements", fmt.Sprintf(`{"appid":%d}`, firstApp)), `"achievements_unavailable"`)
-		if f.hit(storePricesPath) != 0 {
+		if f.hit(storeBrowsePath) != 0 {
 			t.Fatal("private wishlist initiated a Store lookup")
 		}
 	})
 
 	t.Run("cold Store failure", func(t *testing.T) {
 		f := newFakeSteam(t, time.Second)
-		f.reply(storePricesPath, 429, "rate limit")
+		f.reply(storeBrowsePath, 429, "rate limit")
 		h := startTestHost(t, f, fixtureID, "", "")
 		contains(t, toolAnswer(t, h, "steam_wishlist", "{}"), `"available":true`, `"prices_checked":0`, `"rate_limited"`)
 		card := viewAnswer(t, h, wire.UIParams{Contribution: summaryID, Size: wire.SizeCompact, Placement: wire.PlacementOverviewCard, UIVersion: 12})
@@ -491,19 +570,24 @@ func TestHiddenAndPartialReads(t *testing.T) {
 
 func TestInvalidSteamConfiguration(t *testing.T) {
 	for _, test := range []struct {
-		id      string
-		country string
-		issue   problem
+		id, country, want string
+		issue             problem
 	}{
-		{"", "", problemSetup},
-		{"00000000000000000", "", problemInvalidID},
-		{"https://example.com/id/unsafe", "", problemInvalidID},
-		{fixtureID, "ZZ", problemCountry},
-		{fixtureID, "gb", ""},
+		{"", "", "", problemSetup},
+		{"00000000000000000", "", "", problemInvalidID},
+		{"https://example.com/id/unsafe", "", "", problemInvalidID},
+		{fixtureID, "ZZ", "", problemCountry},
+		{fixtureID, "USA", "", problemCountry},
+		{fixtureID, "", "", ""},
+		{fixtureID, " \t", "", ""},
+		{fixtureID, " jp ", "JP", ""},
+		{fixtureID, "gb", "GB", ""},
+		{fixtureID, "US", "US", ""},
+		{fixtureID, "CN", "CN", ""},
 	} {
 		c, issue := (config{AuthMode: modeWebAPIKey, SteamID: test.id, CountryCode: test.country}).normalized("synthetic-key")
-		if issue != test.issue || (issue == "" && c.CountryCode != "GB") {
-			t.Errorf("configuration issue=%q country=%q, expected issue %q", issue, c.CountryCode, test.issue)
+		if issue != test.issue || (issue == "" && c.CountryCode != test.want) {
+			t.Errorf("country %q: got %q, %q; want %q, %q", test.country, c.CountryCode, issue, test.want, test.issue)
 		}
 	}
 	f := newFakeSteam(t, time.Second)
@@ -544,7 +628,7 @@ func TestNavigationPagerAndEmptySnapshots(t *testing.T) {
 		t.Fatal("expected only the remaining games on the last page")
 	}
 	v = act(t, h, p, v, "library-previous", nil)
-	if v.Sections[2].Items[0].Title != "Fixture 13" || f.hit(ownedPath) != 1 || f.hit(storePricesPath) != 0 {
+	if v.Sections[2].Items[0].Title != "Fixture 13" || f.hit(ownedPath) != 1 || f.hit(storeBrowsePath) != 0 {
 		t.Fatal("paging should reuse the local library, with no Store reads for an empty wishlist")
 	}
 	contains(t, toolAnswer(t, h, "steam_wishlist", "{}"), `"wishlist_count":0`, `"items":[]`, `"discounted_count":0`)

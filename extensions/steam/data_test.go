@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +41,13 @@ type fakeSteam struct {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type idleTrackingTransport struct {
+	http.RoundTripper
+	idleCloses int
+}
+
+func (t *idleTrackingTransport) CloseIdleConnections() { t.idleCloses++ }
 
 func newFakeSteam(t *testing.T, timeout time.Duration) *fakeSteam {
 	return newFakeSteamMode(t, timeout, "")
@@ -82,6 +88,10 @@ func newFakeSteamMode(t *testing.T, timeout time.Duration, access string) *fakeS
 			wantKey, wantToken = access == "", access != ""
 		case playerLinkPath, wishlistPath:
 			wantToken = access != ""
+		case fixtureCountryPath:
+			method, wantToken = http.MethodPost, true
+		case fixtureMobileSummariesPath:
+			wantToken = true
 		case progressPath:
 			method, wantToken = http.MethodPost, true
 		case userAchievementsPath:
@@ -89,8 +99,8 @@ func newFakeSteamMode(t *testing.T, timeout time.Duration, access string) *fakeS
 		case globalAchievementsPath, gameAchievementsPath, newsForAppPath:
 		case authBasePath + beginQRPath + "/v1/", authBasePath + pollQRPath + "/v1/":
 			method = http.MethodPost
-		case storeNamesPath, reviewsAPIPath:
-		case storePricesPath, storeSearchPath:
+		case storeBrowsePath, reviewsAPIPath, storeCategoriesPath:
+		case appDetailsPath, storeSearchPath:
 			wantHost = storeHost
 		default:
 			if !strings.HasPrefix(req.URL.Path, tagCatalogPath) && !strings.HasPrefix(req.URL.Path, appReviewsPath) {
@@ -162,6 +172,8 @@ func (f *fakeSteam) seed() {
 		}
 		_, _ = fmt.Fprintf(w, `{"response":{"players":[{"steamid":%q,"personaname":"Fixture Pilot","personastate":1,"communityvisibilitystate":3,"gameextrainfo":"Synthetic Adventure","gameid":%q}]}}`, id, appIDText(firstApp))
 	})
+	f.reply(fixtureCountryPath, http.StatusOK, `{"response":{"country":"US"}}`)
+	f.reply(fixtureMobileSummariesPath, http.StatusOK, `{"players":[]}`)
 	f.handle(ownedPath, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if q.Get("include_appinfo") != "1" || q.Get("include_played_free_games") != "1" || q.Get("steamid") == "" {
@@ -172,19 +184,28 @@ func (f *fakeSteam) seed() {
 	f.reply(recentPath, 200, fmt.Sprintf(`{"response":{"total_count":2,"games":[{"appid":%d,"name":"Zeta Rally","playtime_2weeks":40,"playtime_forever":600},{"appid":%d,"name":"Synthetic Adventure","playtime_2weeks":90,"playtime_forever":200}]}}`, secondApp, firstApp))
 	f.reply(achievementsPath, 200, `{"playerstats":{"success":true,"gameName":"Synthetic Adventure","achievements":[{"achieved":1},{"achieved":0},{"achieved":1}]}}`)
 	f.reply(wishlistPath, 200, fmt.Sprintf(`{"response":{"items":[{"appid":%d,"priority":2},{"appid":%d,"priority":1},{"appid":%d,"priority":3}]}}`, secondApp, firstApp, thirdApp))
-	f.reply(storeNamesPath, 200, fmt.Sprintf(`{"response":{"store_items":[{"appid":%d,"name":"Synthetic Adventure","success":1},{"appid":%d,"name":"Zeta Rally","success":1},{"appid":%d,"name":"Alpha Café","success":1}]}}`, firstApp, secondApp, thirdApp))
-	f.handle(storePricesPath, func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if q.Get("filters") != "price_overview" || q.Get("appids") != fmt.Sprintf("%d,%d,%d", firstApp, secondApp, thirdApp) {
-			f.t.Error("Store did not receive one batched price lookup")
+	f.handle(storeBrowsePath, func(w http.ResponseWriter, r *http.Request) {
+		input := fixtureBrowseInput(f.t, r)
+		salePrice, fullPrice := "$3.99", "$6.99"
+		if input.Context["country_code"] == "GB" {
+			salePrice, fullPrice = "£3.99", "£6.99"
 		}
-		currency, salePrice, fullPrice := "USD", "$3.99", "$6.99"
-		if cc := q.Get("cc"); cc == "GB" {
-			currency, salePrice, fullPrice = "GBP", "£3.99", "£6.99"
-		} else if cc != "US" {
-			f.t.Error("Store did not receive a normalized country code")
+		rows := make([]map[string]any, 0, len(input.IDs))
+		for _, app := range input.IDs {
+			row := map[string]any{"appid": app.AppID, "success": 1}
+			switch app.AppID {
+			case firstApp:
+				row["name"] = "Synthetic Adventure"
+				row["best_purchase_option"] = map[string]any{"final_price_in_cents": "399", "formatted_final_price": salePrice, "discount_pct": 40}
+			case secondApp:
+				row["name"] = "Zeta Rally"
+				row["best_purchase_option"] = map[string]any{"final_price_in_cents": "699", "formatted_final_price": fullPrice}
+			case thirdApp:
+				row["name"] = "Alpha Café"
+			}
+			rows = append(rows, row)
 		}
-		_, _ = fmt.Fprintf(w, `{"%d":{"success":true,"data":{"price_overview":{"currency":%q,"final":399,"final_formatted":%q,"discount_percent":40}}},"%d":{"success":true,"data":{"price_overview":{"currency":%q,"final":699,"final_formatted":%q,"discount_percent":0}}},"%d":{"success":true,"data":[]}}`, firstApp, currency, salePrice, secondApp, currency, fullPrice, thirdApp)
+		_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"store_items": rows}})
 	})
 }
 
@@ -219,7 +240,7 @@ func TestQRReadRoutes(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(w, `{"response":{"achievement_progress":[{"appid":%d,"unlocked":1,"total":1},{"appid":%d,"unlocked":2,"total":3}]}}`, secondApp, firstApp)
 	})
-	f.handle(storeNamesPath, func(w http.ResponseWriter, r *http.Request) {
+	f.handle(storeBrowsePath, func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Context struct {
 				Country  string `json:"country_code"`
@@ -237,7 +258,7 @@ func TestQRReadRoutes(t *testing.T) {
 		default:
 			t.Error("StoreBrowse did not receive a supported locale")
 		}
-		_, _ = fmt.Fprintf(w, `{"response":{"store_items":[{"appid":%d,"name":%q,"success":1}]}}`, firstApp, name)
+		_, _ = fmt.Fprintf(w, `{"response":{"store_items":[{"appid":%d,"name":%q,"success":1,"best_purchase_option":{"final_price_in_cents":"399","discount_pct":40}},{"appid":%d,"name":"Zeta Rally","success":1},{"appid":%d,"name":"Alpha Café","success":1}]}}`, firstApp, name, secondApp, thirdApp)
 	})
 
 	dir := t.TempDir()
@@ -266,7 +287,7 @@ func TestQRReadRoutes(t *testing.T) {
 	authStep(t, h, "")
 	await(t, 5*time.Second, func() bool { return authStep(t, h, qrStep).Done })
 	await(t, time.Second, func() bool {
-		return f.hit(wishlistPath) == 1 && f.hit(storeNamesPath) == 1 && f.hit(storePricesPath) == 1
+		return f.hit(wishlistPath) == 1 && f.hit(storeBrowsePath) == 1 && f.hit(appDetailsPath) == 0
 	})
 	profile := toolAnswer(t, h, "steam_profile", "{}")
 	contains(t, profile, "Private QR Pilot", `"public":false`, `"state":"online"`, "Synthetic Adventure", `"owned_game_count":3`)
@@ -275,7 +296,7 @@ func TestQRReadRoutes(t *testing.T) {
 	contains(t, toolAnswer(t, h, "steam_library", `{"query":"zeta"}`), "Zeta Rally", `"playtime_forever":600`)
 	contains(t, toolAnswer(t, h, "steam_achievements", fmt.Sprintf(`{"appid":%d}`, firstApp)), `"total":3`, `"unlocked":2`)
 	contains(t, toolAnswer(t, h, "steam_wishlist", `{"limit":1}`), "示例冒险", `"country_code":"GB"`, `"currency":"GBP"`, `"discounted_count":1`)
-	for path, want := range map[string]int{playerLinkPath: 1, ownedPath: 1, recentPath: 1, progressPath: 1, wishlistPath: 2, storeNamesPath: 2, storePricesPath: 2} {
+	for path, want := range map[string]int{playerLinkPath: 1, ownedPath: 1, recentPath: 1, progressPath: 1, wishlistPath: 2, storeBrowsePath: 2, appDetailsPath: 0} {
 		if n := f.hit(path); n != want {
 			t.Errorf("expected %d %s reads, got %d", want, path, n)
 		}
@@ -327,9 +348,9 @@ func TestQRReadRoutes(t *testing.T) {
 	contains(t, toolAnswer(t, h, "steam_achievements", fmt.Sprintf(`{"appid":%d}`, firstApp)), `"available":false`, string(problemAchievements))
 	f.reply(playerLinkPath, 200, `{"response":{"accounts":[]}}`)
 	f.reply(wishlistPath, http.StatusForbidden, "hidden")
-	prices := f.hit(storePricesPath)
+	quotes := f.hit(storeBrowsePath)
 	if got := act(t, h, nav, view, "refresh", nil); len(got.Sections) != 5 || got.Sections[2].Items[0].Title != "Alpha Café" ||
-		got.Sections[3].Items[0].Title != english.message(problemWishlist, false) || f.hit(storePricesPath) != prices {
+		got.Sections[3].Items[0].Title != english.message(problemWishlist, false) || f.hit(storeBrowsePath) != quotes {
 		t.Fatal("library reads should use the signed-in SteamID even if the profile is unavailable")
 	}
 	var status wire.AuthStatus
@@ -377,6 +398,51 @@ func TestQRReadErrorRedactsURLError(t *testing.T) {
 	assertHidden(t, out.Text+string(raw), access, saved.RefreshToken, requestID, firstQR, "access_token=", "steamids", apiBase)
 }
 
+func TestQRSnapshotReadsWhileProfileIsPending(t *testing.T) {
+	now := time.Now()
+	expires := now.Add(time.Hour)
+	access := fixtureJWT(t, fixtureID, expires, "snapshot-access")
+	f := newFakeSteamMode(t, 0, access)
+	releaseProfile := make(chan struct{})
+	f.handle(playerLinkPath, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-releaseProfile:
+			_, _ = fmt.Fprintf(w, `{"response":{"accounts":[{"public_data":{"steamid":%q,"persona_name":"QR Pilot"}}]}}`, fixtureID)
+		case <-r.Context().Done():
+		}
+	})
+	q := &qrAuth{ctx: t.Context(), client: steamClient{http: f.http}, now: time.Now,
+		config: config{AuthMode: modeQR}}
+	q.mu.Lock()
+	q.installLocked(steamTokens{secret: fixtureSecret(t, fixtureID, now), refreshExpiry: expires, access: access, accessExpiry: expires})
+	d := q.session.reads
+	q.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	result := make(chan snapshot, 1)
+	go func() { result <- d.snapshot(ctx, "english", false, true) }()
+	await(t, time.Second, func() bool {
+		return f.hit(playerLinkPath) == 1 && f.hit(recentPath) == 1 && f.hit(ownedPath) == 1 &&
+			f.hit(fixtureCountryPath) == 1 && f.hit(wishlistPath) == 1
+	})
+	close(releaseProfile)
+	select {
+	case s := <-result:
+		if s.player.Data == nil || s.recent.Data == nil || s.library.Data == nil || s.wishlist.Data == nil ||
+			s.player.Issue != "" || s.recent.Issue != "" || s.library.Issue != "" || s.wishlist.Issue != "" {
+			t.Fatalf("the parallel snapshot did not populate all sections: %+v", s)
+		}
+	case <-ctx.Done():
+		t.Fatal("parallel snapshot did not complete")
+	}
+	playtime, playtimeErr := d.stores.playtime.History(fixtureID)
+	prices, pricesErr := d.stores.prices.Histories(fixtureID, "US", firstApp)
+	if playtimeErr != nil || pricesErr != nil || len(playtime) != 1 || prices[firstApp].Latest.Final != 399 {
+		t.Fatal("parallel reads did not record the signed-in account's observations")
+	}
+}
+
 func TestSteamAccessTokenCannotFollowRedirect(t *testing.T) {
 	count := 0
 	c := steamClient{http: steamHTTP(roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -391,7 +457,7 @@ func TestSteamAccessTokenCannotFollowRedirect(t *testing.T) {
 	if _, issue := c.profile(t.Context(), fixtureID); issue != problemResponse || count != 1 {
 		t.Fatal("credential-bearing request should stop at a redirect")
 	}
-	if issue := c.get(t.Context(), storeBase+storePricesPath, nil, true, &struct{}{}); issue != problemResponse || count != 1 {
+	if issue := c.get(t.Context(), storeBase+appDetailsPath, nil, true, &struct{}{}); issue != problemResponse || count != 1 {
 		t.Fatal("credential-bearing request should not be sent to the Store")
 	}
 }
@@ -563,7 +629,7 @@ func TestSteamCacheLayersAndScope(t *testing.T) {
 	load()
 	d = f.data(dir, fixtureVanity, "US", clock)
 	load()
-	for _, path := range []string{vanityPath, playerPath, ownedPath, recentPath, wishlistPath, storePricesPath} {
+	for _, path := range []string{vanityPath, playerPath, ownedPath, recentPath, wishlistPath, storeBrowsePath} {
 		count(path, 1)
 	}
 	now = now.Add(11 * time.Minute)
@@ -572,14 +638,14 @@ func TestSteamCacheLayersAndScope(t *testing.T) {
 	count(playerPath, 2)
 	count(ownedPath, 1)
 	count(recentPath, 2)
-	count(storePricesPath, 2)
+	count(storeBrowsePath, 2)
 
 	d = f.data(dir, fixtureVanity, "GB", clock)
 	load()
 	count(vanityPath, 1)
 	count(playerPath, 2)
 	count(ownedPath, 1)
-	count(storePricesPath, 3)
+	count(storeBrowsePath, 3)
 
 	now = now.Add(8 * time.Hour)
 	load()
@@ -589,7 +655,7 @@ func TestSteamCacheLayersAndScope(t *testing.T) {
 	d = f.data(dir, fixtureID2, "GB", clock)
 	load()
 	count(ownedPath, 3)
-	count(storePricesPath, 5)
+	count(storeBrowsePath, 5)
 	files, err := os.ReadDir(filepath.Join(dir, "steam-cache-v1"))
 	if err != nil || len(files) != 5 {
 		t.Fatalf("expected five fixed cache slots, got %d: %v", len(files), err)
@@ -651,26 +717,25 @@ func TestStorePriceBatchesAreBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.reply(wishlistPath, 200, string(payload))
-	f.handle(storePricesPath, func(w http.ResponseWriter, r *http.Request) {
-		apps := strings.Split(r.URL.Query().Get("appids"), ",")
-		if len(apps) != storeBatchSize {
-			t.Errorf("batch size %d", len(apps))
+	f.handle(storeBrowsePath, func(w http.ResponseWriter, r *http.Request) {
+		input := fixtureBrowseInput(t, r)
+		if len(input.IDs) != storeBatchSize {
+			t.Errorf("batch size %d", len(input.IDs))
 		}
-		result := map[string]any{}
-		for _, app := range apps {
-			id, _ := strconv.ParseUint(app, 10, 32)
-			if id >= uint64(firstApp)+maxWishlistItems {
+		rows := make([]map[string]any, 0, len(input.IDs))
+		for _, app := range input.IDs {
+			if app.AppID >= firstApp+maxWishlistItems {
 				t.Error("looked up prices beyond the snapshot limit")
 			}
-			result[app] = map[string]any{"success": false}
+			rows = append(rows, map[string]any{"id": app.AppID, "success": 15})
 		}
-		_ = json.NewEncoder(w).Encode(result)
+		_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"store_items": rows}})
 	})
 	got, issue := (steamClient{http: f.http, key: f.key}).wishlist(t.Context(), fixtureID, defaultCountry, "english")
 	if issue != "" || got.Total != len(items) || got.Checked != maxWishlistItems || len(got.Items) != maxWishlistItems {
 		t.Fatalf("bounded snapshot issue=%q, items=%d, checked=%d, total=%d", issue, len(got.Items), got.Checked, got.Total)
 	}
-	if requests := f.hit(storePricesPath); requests != maxWishlistItems/storeBatchSize {
+	if requests := f.hit(storeBrowsePath); requests != maxWishlistItems/storeBatchSize {
 		t.Fatalf("%d Store price requests", requests)
 	}
 }
@@ -680,9 +745,9 @@ func TestSteamRedirectAndEchoCannotExposeKey(t *testing.T) {
 	d := f.data(t.TempDir(), fixtureID, "", time.Now)
 	ctx := t.Context()
 	f.handle(playerPath, func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, storeBase+storePricesPath, http.StatusFound)
+		http.Redirect(w, r, storeBase+appDetailsPath, http.StatusFound)
 	})
-	if p := d.account(ctx, profileTTL, true); p.Data != nil || p.Issue != problemResponse || f.hit(storePricesPath) != 0 {
+	if p := d.account(ctx, profileTTL, true); p.Data != nil || p.Issue != problemResponse || f.hit(appDetailsPath) != 0 {
 		t.Fatal("unexpected success or redirect from the key-bearing endpoint")
 	}
 	f.reply(playerPath, 200, fmt.Sprintf(`{"response":{"players":[{"steamid":%q,"personaname":%q,"communityvisibilitystate":3,"gameextrainfo":%q}]}}`, fixtureID, f.key, f.key))
@@ -702,6 +767,8 @@ func TestSteamRedirectAndEchoCannotExposeKey(t *testing.T) {
 
 func TestHTTPTimeoutAndExpiredSnapshot(t *testing.T) {
 	f := newFakeSteam(t, 50*time.Millisecond)
+	transport := &idleTrackingTransport{RoundTripper: f.http.Transport}
+	f.http.Transport = transport
 	now := time.Now()
 	d := f.data(t.TempDir(), fixtureID, "", func() time.Time { return now })
 	ctx := context.Background()
@@ -714,8 +781,54 @@ func TestHTTPTimeoutAndExpiredSnapshot(t *testing.T) {
 	if r := d.recentGames(ctx, p, false); r.Data == nil || !r.Stale || r.Issue != problemTimeout {
 		t.Fatalf("timeout did not reuse a labeled snapshot: %+v", r)
 	}
+	f.handle(recentPath, func(w http.ResponseWriter, r *http.Request) {
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+		}
+		<-r.Context().Done()
+	})
 	now = now.Add(maxStaleAge)
 	if r := d.recentGames(ctx, p, false); r.Data != nil || r.Issue != problemTimeout {
 		t.Fatalf("old snapshot survived its age limit: %+v", r)
+	}
+	if transport.idleCloses != 2 || f.hit(recentPath) != 3 {
+		t.Fatalf("read timeouts should drain idle connections without retrying: closes=%d reads=%d", transport.idleCloses, f.hit(recentPath))
+	}
+}
+
+func TestExpiredSnapshotSurvivesCoalescedReadDeadline(t *testing.T) {
+	f := newFakeSteam(t, 2*time.Second)
+	now := time.Now()
+	d := f.data(t.TempDir(), fixtureID, "", func() time.Time { return now })
+	p := d.account(t.Context(), profileTTL, false)
+	first := d.recentGames(t.Context(), p, false)
+	if first.Data == nil || first.Stale {
+		t.Fatalf("missing initial snapshot: %+v", first)
+	}
+	now = now.Add(recentTTL + time.Minute)
+	started := make(chan struct{})
+	f.handle(recentPath, func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	})
+	owner, cancelOwner := context.WithCancel(t.Context())
+	defer cancelOwner()
+	done := make(chan reading[gameList], 1)
+	go func() { done <- d.recentGames(owner, p, true) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("the in-flight refresh did not reach Steam")
+	}
+	waiter, cancelWaiter := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelWaiter()
+	got := d.recentGames(waiter, p, false)
+	cancelOwner()
+	<-done
+	if got.Data == nil || got.Data.Total != first.Data.Total || !got.Stale || got.Issue != problemTimeout || got.At != first.At {
+		t.Fatalf("the coalesced read lost its stale snapshot: %+v", got)
+	}
+	if f.hit(recentPath) != 2 {
+		t.Fatal("a waiting client should share the refresh")
 	}
 }

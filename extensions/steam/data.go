@@ -15,8 +15,8 @@ const (
 	sortPlaytime  = "playtime"
 	sortName      = "name"
 	maxQueryRunes = 100
-	readBudget    = 12 * time.Second
-	httpTimeout   = 4 * time.Second
+	readBudget    = 18 * time.Second
+	httpTimeout   = 12 * time.Second
 )
 
 type steamData struct {
@@ -26,15 +26,19 @@ type steamData struct {
 	session     *qrSession
 	vanity      *cacheSlot[string]
 	profile     *cacheSlot[player]
+	qrCountry   *cacheSlot[string]
+	qrLocation  *cacheSlot[string]
 	library     *cacheSlot[gameList]
 	recent      *cacheSlot[gameList]
 	wishes      *cacheSlot[wishList]
 	wishIDs     *cacheSlot[map[uint32]struct{}]
 	friendList  *cacheSlot[friendRoster]
 	friendState *cacheSlot[[]player]
+	progress    gameReadCache[achievementProgressKey, achievementProgress]
 	stores      steamStores
+	memory      memoryObservations
 	lastAccount atomic.Pointer[reading[player]]
-	inbox       atomic.Pointer[[]wishlistDelivery]
+	inbox       atomic.Pointer[wishlistInbox]
 }
 
 func newSteamData(cfg config, key, dir string, httpClient *http.Client, now func() time.Time) *steamData {
@@ -58,21 +62,31 @@ func newAccountData(cfg config, client steamClient, dataDir string, now func() t
 		cacheDir = filepath.Join(dataDir, "steam-cache-v1")
 	}
 	d := &steamData{
-		client:  client,
-		config:  cfg,
-		session: session,
-		vanity:  newSlot[string](cacheDir, "vanity", now, session),
-		profile: newSlot[player](cacheDir, "profile", now, session),
-		library: newSlot[gameList](cacheDir, "library", now, session),
-		recent:  newSlot[gameList](cacheDir, "recent", now, session),
-		wishes:  newSlot[wishList](cacheDir, "wishlist", now, session),
-		wishIDs: newSlot[map[uint32]struct{}]("", "", now, session),
-		stores:  newSteamStores(dataDir),
+		client:   client,
+		config:   cfg,
+		session:  session,
+		vanity:   newSlot[string](cacheDir, "vanity", now, session),
+		profile:  newSlot[player](cacheDir, "profile", now, session),
+		library:  newSlot[gameList](cacheDir, "library", now, session),
+		recent:   newSlot[gameList](cacheDir, "recent", now, session),
+		wishes:   newSlot[wishList](cacheDir, "wishlist", now, session),
+		wishIDs:  newSlot[map[uint32]struct{}]("", "", now, session),
+		progress: gameReadCache[achievementProgressKey, achievementProgress]{session: session},
+		stores:   newSteamStores(dataDir),
+	}
+	d.wishes.mergeStale = mergeStaleWishlist
+	if session != nil {
+		d.qrCountry = newSlot[string]("", "", now, session)
+		d.qrLocation = newSlot[string]("", "", now, session)
+	} else if cfg.CountryCode == "" {
+		// Older profile snapshots can still supply stale presence during the first region lookup.
+		d.profile.isFresh = func(p *player) bool { return p.ProfileCountry != nil }
 	}
 	if cfg.FriendsRadarEnabled {
 		d.friendList = newSlot[friendRoster]("", "", now, session)
 		d.friendState = newSlot[[]player]("", "", now, session)
-		d.friendList.freshOnly, d.friendState.freshOnly = true, true
+		// Friend membership verifies visibility and selection for subsequent reads.
+		d.friendList.staleLimit, d.friendState.staleLimit = 0, friendMaxStaleAge
 	}
 	return d
 }
@@ -99,11 +113,32 @@ func (a *app) readContext(parent context.Context) (*steamData, context.Context, 
 	}
 	d := s.reads
 	a.qr.mu.Unlock()
-	stop := context.AfterFunc(s.ctx, cancel)
-	if s.ctx.Err() != nil {
+	return d, ctx, d.cancelOnSessionEnd(cancel)
+}
+
+// Public Store reads and memory exports can inspect a current QR session
+// without waiting for secret restoration or refreshing credentials.
+func (a *app) currentQRData() *steamData {
+	if a.qr == nil || a.setup != "" && a.setup != problemAuthRequired {
+		return nil
+	}
+	a.qr.mu.Lock()
+	defer a.qr.mu.Unlock()
+	if s := a.qr.session; s != nil && s.currentLocked() && s.refreshExpiryLocked().After(a.qr.now()) {
+		return s.reads
+	}
+	return nil
+}
+
+func (d *steamData) cancelOnSessionEnd(cancel context.CancelFunc) func() {
+	if d.session == nil {
+		return cancel
+	}
+	stop := context.AfterFunc(d.session.ctx, cancel)
+	if d.session.ctx.Err() != nil {
 		cancel()
 	}
-	return d, ctx, func() {
+	return func() {
 		stop()
 		cancel()
 	}
@@ -128,6 +163,8 @@ func (d *steamData) sessionIssue() problem {
 func (d *steamData) readClient(ctx context.Context) (steamClient, problem) {
 	c := d.client
 	if d.session != nil {
+		ctx, cancel := context.WithTimeout(ctx, apiReadTimeout)
+		defer cancel()
 		t, issue := d.session.access(ctx)
 		if issue != "" {
 			return steamClient{}, issue
@@ -140,15 +177,20 @@ func (d *steamData) readClient(ctx context.Context) (steamClient, problem) {
 // The session lock also guards lookup and publication of these in-memory slots.
 func (d *steamData) clearLocked() {
 	d.profile.clear()
+	d.qrCountry.clear()
+	d.qrLocation.clear()
 	d.library.clear()
 	d.recent.clear()
 	d.wishes.clear()
 	d.wishIDs.clear()
+	d.progress.clear()
 	if d.friendList != nil {
 		d.friendList.clear()
 		d.friendState.clear()
 	}
 	d.stores.clearMemory()
+	d.memory.genres.clearMemory()
+	d.memory.achievements.clearMemory()
 	d.inbox.Store(nil)
 }
 
@@ -264,11 +306,16 @@ func (d *steamData) readGames(ctx context.Context, p reading[player], slot *cach
 }
 
 func (d *steamData) wishlist(ctx context.Context, p reading[player], language string, refresh bool) reading[wishList] {
+	r, _ := d.wishlistWithCountry(ctx, p, language, refresh)
+	return r
+}
+
+func (d *steamData) wishlistWithCountry(ctx context.Context, p reading[player], language string, refresh bool) (reading[wishList], string) {
 	id, issue := d.readID(p)
+	country := d.storeCountry(ctx, id)
 	if issue != "" {
-		return reading[wishList]{Issue: issue}
+		return reading[wishList]{Issue: issue}, country
 	}
-	country := d.config.CountryCode
 	return d.wishes.read(ctx, id+"/"+country+"/"+language, wishlistTTL, refresh, func(ctx context.Context) (*wishList, problem) {
 		c, issue := d.readClient(ctx)
 		if issue != "" {
@@ -280,7 +327,7 @@ func (d *steamData) wishlist(ctx context.Context, p reading[player], language st
 			d.recordSnapshot(func() { _ = d.stores.prices.Observe(id, country, at, quotes) })
 		}
 		return list, issue
-	})
+	}), country
 }
 
 func (d *steamData) achievements(ctx context.Context, p reading[player], appID uint32, language string) reading[achievementProgress] {
@@ -288,12 +335,9 @@ func (d *steamData) achievements(ctx context.Context, p reading[player], appID u
 	if issue != "" {
 		return reading[achievementProgress]{Issue: issue}
 	}
-	c, issue := d.readClient(ctx)
-	if issue != "" {
-		return reading[achievementProgress]{Issue: issue}
-	}
-	progress, issue := c.achievements(ctx, id, appID, language)
-	return reading[achievementProgress]{Data: progress, Issue: issue}
+	return d.readAchievementProgress(ctx, id, appID, language, func(ctx context.Context, c steamClient) (*achievementProgress, problem) {
+		return c.achievements(ctx, id, appID, language)
+	})
 }
 
 func compareName(a, b game) int {
