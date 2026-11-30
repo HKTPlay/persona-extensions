@@ -117,6 +117,10 @@ class AutoTest(unittest.TestCase):
         self.c.channel_send({"ref": "zh", "reply_to": "m1", "text": chinese})
         self.assertEqual(self.hub.calls, [])
         self.assertEqual(self.backend.sent[-1][1], chinese + "\n\nagent生成")
+        self.hub.result = {"text": "请补充需要改写的原文，当前消息中没有包含要改写的内容。"}
+        english = "Looks fine to me, the switch logic is sound and all dependencies are already initialized."
+        self.c.channel_send({"ref": "en1", "reply_to": "m1", "text": english})
+        self.assertEqual(self.backend.sent[-1][1], english + "\n\nagent生成")
         self.hub.result = OSError("model unavailable")
         english = "Looks fine to me, the switch logic is sound and all dependencies are already initialized."
         self.c.channel_send({"ref": "en2", "reply_to": "m1", "text": english})
@@ -850,7 +854,7 @@ class AutoTest(unittest.TestCase):
     def test_manifest_and_initialize_enable_the_settings(self):
         with open(os.path.join(main.ROOT, "persona-extension.json"), encoding="utf-8") as f:
             manifest = json.load(f)
-        self.assertEqual(manifest["version"], "0.5.8")
+        self.assertEqual(manifest["version"], "0.5.9")
         self.assertIn("models", manifest["permissions"]["hub"])
         settings = manifest["configuration"]["properties"]
         self.assertEqual(settings["auto_active_minutes"]["default"], 10)

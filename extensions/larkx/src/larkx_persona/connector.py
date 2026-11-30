@@ -1413,6 +1413,9 @@ class Connector:
         if not rewritten or _mostly_foreign(rewritten):
             self._log("auto reply rewrite failed: still not Chinese")
             return body
+        if re.search(r"改写|原文|请提供|请补充", rewritten) and not re.search(r"改写|原文", candidate):
+            self._log("auto reply rewrite failed: the model answered about the task")
+            return body
         self._log("auto reply rewritten in Chinese")
         return rewritten
 
