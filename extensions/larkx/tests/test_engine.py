@@ -388,6 +388,20 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(observe([user, answer], quiet, 30)[2], "answer")
         self.assertIsNone(observe([user, answer, tool], quiet, 40)[2])
 
+    def test_a_punctuation_only_text_is_not_the_answer(self):
+        run = {"request": "r", "cursor": 0}
+        user = {"role": "user", "text": agent_turn.marker("r") + "\nrequest"}
+        wait = {"role": "assistant", "kind": "text", "text": "…"}
+        end = {"kind": "notice", "turn_duration": {}}
+        answer = {"role": "assistant", "kind": "text", "text": "已通过了"}
+        def observe(rows, quiet=None, now=10):
+            return agent_turn.observe({"items": rows}, run, quiet, now)
+        self.assertEqual(observe([user, wait, end])[2], "")
+        _, quiet, result = observe([user, wait])
+        self.assertIsNone(result)
+        self.assertIsNone(observe([user, wait], quiet, 30)[2])  # keeps waiting for the real answer
+        self.assertEqual(observe([user, wait, answer, end])[2], "已通过了")
+
     def test_http_paths_bearer_and_multi_page_items(self):
         api = HubAPI("https://example.com/hub/", "synthetic")
         pages = [{"items": [{"seq": 1, "role": "user"}], "more_after": True},

@@ -1,5 +1,6 @@
 """Identify one request in a hub transcript and decide when its answer is final."""
 
+import re
 from itertools import chain
 
 POLL_SECONDS = 3
@@ -30,10 +31,15 @@ def _user_message(item):
     return _role(item) == "user" and item.get("kind") in (None, "", "text", "message", "user")
 
 
+_WORDS = re.compile(r"[0-9A-Za-z\u3040-\u30ff\u4e00-\u9fff]")
+
+
 def _answer(item, marked):
     # Older marked transcripts also represent a text message with just its role and content.
     if _role(item) == "assistant" and (item.get("kind") == "text" or (marked and not item.get("kind"))):
-        return _text(item)
+        text = _text(item)
+        # A text of only punctuation ("…", "...") is a stand-in while the agent waits for its own work, not an answer.
+        return text if _WORDS.search(text) else ""
     return ""
 
 
