@@ -53,6 +53,10 @@ class AlarmTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.db = os.path.join(tmp.name, "alarms.db")
+        for name, value in (("ALARM_GROUP_WAIT_SECONDS", .05), ("ALARM_GROUP_RETRY_SECONDS", .01)):
+            patcher = mock.patch("larkx_persona.connector." + name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.backend, self.hub = AlarmBackend(), AutoHub()
         self.connect()
 
@@ -221,6 +225,19 @@ class AlarmTest(unittest.TestCase):
         self.assertEqual(len(text), 3000)
         self.assertIn("https://example.com/end", text)
         self.assertNotIn("zzz", text)
+
+    def test_a_group_created_after_the_card_is_still_used(self):
+        self.poll()
+        self.append(card(1))
+        lookups = []
+        def later(q):
+            lookups.append(q)
+            return [GROUP] if q == TARGET[:8] and len(lookups) >= 3 else self.backend.groups if q == TARGET[:8] else \
+                [{"id": "source", "name": SOURCE, "kind": "dm", "active": 0}]
+        self.backend.search_chats.side_effect = later
+        self.poll()
+        self.assertEqual(self.backend.sent[0][0], "g")
+        self.backend.ensure_bot_member.assert_called_once_with("g", "8001")
 
     def test_agent_without_group_uses_self_dm(self):
         self.c.agent_engine, self.c.hub_api = "lark_agent", FakeAPI()

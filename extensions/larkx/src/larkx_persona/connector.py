@@ -70,6 +70,8 @@ AGENT_RETRY_SECONDS = [2, 5, 15]
 # The send key a hook delivery claims, once per message id: a message with one is a hook command, not an /agent.
 HOOK_KEY = "hook:"
 AUTO_DEBOUNCE_SECONDS = 15
+ALARM_GROUP_WAIT_SECONDS = 180
+ALARM_GROUP_RETRY_SECONDS = 20
 AUTO_FOLLOW_SECONDS = 2 * 3600
 # How an automatic answer should read: it goes out as the user, to the person who asked (setting auto_reply_style).
 AUTO_REPLY_STYLE = ("你的回复会原样以我的身份发给对方：直接写给对方的话，口语、简短（不超过 400 字），第一句给结论，"
@@ -792,6 +794,13 @@ class Connector:
 
     def _route_alarm(self, me, stop, m, title, target, raw):
         group = alarm.group(self.backend, target)
+        # The alarm's handling group is often created a minute after the card (by the alarm platform or whoever
+        # joins first): look again for a while before handing the alarm to the assistant instead.
+        deadline = time.monotonic() + ALARM_GROUP_WAIT_SECONDS
+        while not group and not stop.is_set() and time.monotonic() < deadline:
+            if stop.wait(ALARM_GROUP_RETRY_SECONDS):
+                return False
+            group = alarm.group(self.backend, target)
         self._log("alarm group " + ("matched" if group else "missing"))
         chat = group["id"] if group else ""
         if not group:
