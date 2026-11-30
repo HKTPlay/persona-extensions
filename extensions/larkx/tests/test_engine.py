@@ -472,6 +472,17 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(msg["message"]["id"], "r1")
         self.assertFalse(self.c.store.agent_runs(ME))
 
+    def test_a_model_api_error_answer_is_not_sent_and_goes_to_the_channel(self):
+        self.api.answer = "API Error: You've hit your personal quota limit. It resets in 38m."
+        self.live(1, "check")
+        self.assertTrue(self.hub.got.wait(3))
+        msg, = self.hub.received
+        self.assertEqual(msg["message"]["id"], "r1")
+        self.assertEqual(self.backend.sent, [])
+        for text in ("Looks fine, the quota check in limiter.go is correct.", "改动没问题，可以合。"):
+            self.assertFalse(connector._api_error(text))
+        self.assertTrue(connector._api_error("API 错误：已达到个人配额上限。"))
+
     def test_uncertain_submission_is_not_replayed_on_the_channel(self):
         self.live(1, "/agent first", sender=ME)
         self.until(lambda: self.count("replied") == 1)
