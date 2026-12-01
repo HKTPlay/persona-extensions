@@ -472,6 +472,19 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(msg["message"]["id"], "r1")
         self.assertFalse(self.c.store.agent_runs(ME))
 
+    def test_thinking_aloud_is_not_sent_and_the_later_answer_is(self):
+        self.api.answer = ("Testing? Wait - NO! Do not output text while waiting! Let me not output text. If I end my turn "
+                           "with no tool calls, does the harness send it to the user? The RULE[user_global] says so.")
+        self.live(1, "check")
+        self.until(lambda: self.api.read.is_set())
+        time.sleep(.3)
+        self.assertEqual(self.backend.sent, [])
+        self.api.rows.append({"role": "assistant", "kind": "text", "text": "看了，没问题，已 ap。"})
+        self.until(lambda: self.backend.sent)
+        self.assertEqual(self.backend.sent[0][1], "看了，没问题，已 ap。\n\ntest suffix")
+        self.assertTrue(connector._reasoning_leak(self.api.answer))
+        self.assertFalse(connector._reasoning_leak("Looks fine: the switch logic is sound, I approved it."))
+
     def test_a_model_api_error_answer_is_not_sent_and_goes_to_the_channel(self):
         self.api.answer = "API Error: You've hit your personal quota limit. It resets in 38m."
         self.live(1, "check")

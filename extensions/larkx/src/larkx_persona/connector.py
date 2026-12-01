@@ -132,6 +132,15 @@ def _api_error(text):
     return len(text) < 400 and bool(_API_ERROR.search(text[:200]))
 
 
+_LEAK = re.compile(r"\b(?:Wait|Let me|Let's|I need to|I will|I'll|my turn|end (?:my|the) turn|tool calls?|the user|harness|"
+                   r"background task|system prompt)\b|RULE\[|<RULE", re.I)
+
+
+def _reasoning_leak(text):
+    """True when an 'answer' is the agent thinking aloud (about its tools, turn or rules) instead of a reply."""
+    return _mostly_foreign(text) and len(set(m.group(0).lower() for m in _LEAK.finditer(text))) >= 3
+
+
 def _mostly_foreign(text):
     """True when an answer is mostly words of a Latin-script language rather than Chinese (code and links aside)."""
     plain = _VERBATIM.sub(" ", text)
@@ -1173,6 +1182,9 @@ class Connector:
                 left = deadline - time.time()
                 if left <= 0:
                     self._agent_event("timeout", run)
+                    fallback = self._agent_fallbacks.pop(run["request"], None) if run.get("rejected") else None
+                    if fallback:
+                        self._start_worker(lambda _stop: fallback(), stop)
                     break
                 if stop.wait(min(delay, left)):
                     return
@@ -1203,7 +1215,18 @@ class Connector:
                         self._start_worker(lambda _stop: fallback(), stop)
                     break
                 if answer and run["auto"]:
-                    answer = self._in_chinese(answer)  # Before the session lock: a rewrite may take a model call.
+                    if answer == run.get("rejected"):
+                        continue  # Still the same unusable text: wait for the agent's next one.
+                    if _reasoning_leak(answer):
+                        run["rejected"] = answer
+                        self._agent_event("error", run, "thinking-aloud text not sent; waiting for the answer")
+                        continue
+                    rewritten = self._in_chinese(answer)  # Before the session lock: a rewrite may take a model call.
+                    if _mostly_foreign(rewritten):
+                        run["rejected"] = answer
+                        self._agent_event("error", run, "answer not in Chinese and rewrite failed; waiting for the answer")
+                        continue
+                    answer = rewritten
                 with self._session_lock:
                     if stop.is_set() or not self._signed_in or self._account_id != run["account"]:
                         return
