@@ -167,7 +167,8 @@ type Attempt struct {
 	Verdict        string     `json:"verdict,omitempty"`
 	Summary        string     `json:"summary,omitempty"`
 
-	TodoAttachError string `json:"todo_attach_error,omitempty"`
+	TodoAttachError   string `json:"todo_attach_error,omitempty"`
+	TodoDetachPending bool   `json:"todo_detach_pending,omitempty"`
 }
 
 // EvidenceReport stores a verification report from an attempt.
@@ -408,13 +409,16 @@ func NormalizePriority(raw string) (string, error) {
 	}
 }
 
+func normalizeTier(raw string) string {
+	return strings.TrimPrefix(strings.TrimSpace(strings.ToLower(raw)), "tier=")
+}
+
 // NormalizeDifficulty parses difficulty (`easy`, `medium`, `hard`, `extreme`) or model tier (`fast`, `standard`, `strong`)
 // and returns (difficulty, modelTier, quotaWeight).
 func NormalizeDifficulty(rawDiff, rawTier string) (string, string, float64, error) {
 	d := strings.TrimSpace(strings.ToLower(rawDiff))
 	d = strings.TrimPrefix(d, "difficulty=")
-	t := strings.TrimSpace(strings.ToLower(rawTier))
-	t = strings.TrimPrefix(t, "tier=")
+	t := normalizeTier(rawTier)
 
 	if d == "" && t != "" {
 		switch t {
@@ -461,7 +465,7 @@ func NormalizeDifficulty(rawDiff, rawTier string) (string, string, float64, erro
 }
 
 // ExtractSchedulingTags inspects explicit parameters and labels/tags to resolve canonical Priority, Difficulty, ModelTier, QuotaWeight, and Machine.
-func ExtractSchedulingTags(explicitPriority, explicitDifficulty, explicitMachine, qos string, labels map[string]string, tags []string) (priority, difficulty, modelTier, machine string, quotaWeight float64, normLabels map[string]string, err error) {
+func ExtractSchedulingTags(explicitPriority, explicitDifficulty, explicitTier, explicitMachine, qos string, labels map[string]string, tags []string) (priority, difficulty, modelTier, machine string, quotaWeight float64, normLabels map[string]string, err error) {
 	normLabels = make(map[string]string, len(labels)+4)
 	for k, v := range labels {
 		cleanKey := strings.TrimSpace(k)
@@ -521,6 +525,12 @@ func ExtractSchedulingTags(explicitPriority, explicitDifficulty, explicitMachine
 		rawDiff = normLabels["difficulty"]
 	}
 	rawTier := normLabels["tier"]
+	if tier := normalizeTier(explicitTier); tier != "" {
+		if labelTier := normalizeTier(rawTier); labelTier != "" && labelTier != tier {
+			return "", "", "", "", 0, nil, fmt.Errorf("model_tier %q conflicts with tier %q in labels or tags", tier, labelTier)
+		}
+		rawTier = explicitTier
+	}
 	difficulty, modelTier, quotaWeight, err = NormalizeDifficulty(rawDiff, rawTier)
 	if err != nil {
 		return "", "", "", "", 0, nil, err
@@ -587,6 +597,7 @@ type EnqueueInput struct {
 	Pool              string
 	Priority          string
 	Difficulty        string
+	ModelTier         string
 	Machine           string
 	AgentType         string
 	Model             string
@@ -631,7 +642,18 @@ type CompleteAttemptInput struct {
 	FullReply  string `json:"full_reply,omitempty"`
 	Artifacts  []Artifact
 	Retryable  *bool
+	RetryAfter time.Duration
 	Now        time.Time
+
+	TodoDetachPending bool
+}
+
+type pendingTodoDetach struct {
+	TaskID    string
+	AttemptNo int
+	TodoID    string
+	MachineID string
+	SessionID string
 }
 
 // TaskFilter specifies filtering criteria for ListTasks.
@@ -965,6 +987,7 @@ func (q *Queue) Enqueue(in EnqueueInput) (EnqueueResult, error) {
 	prio, diff, tier, machine, weight, labels, err := ExtractSchedulingTags(
 		in.Priority,
 		in.Difficulty,
+		in.ModelTier,
 		in.Machine,
 		in.QoS,
 		in.Labels,
@@ -1254,6 +1277,7 @@ func (q *Queue) CompleteAttempt(in CompleteAttemptInput) (*Task, error) {
 	att.Launcher, att.Model, att.SessionID, att.Worktree = in.Launcher, in.Model, in.SessionID, in.Worktree
 	att.BaseSHA, att.HeadSHA, att.FullReply = in.BaseSHA, in.HeadSHA, in.FullReply
 	att.Dirty = cloneBoolPtr(in.Dirty)
+	att.TodoDetachPending = in.TodoDetachPending
 	att.Summary = firstLinePreview(in.Message, 200)
 	t.Summary = att.Summary
 
@@ -1279,11 +1303,16 @@ func (q *Queue) CompleteAttempt(in CompleteAttemptInput) (*Task, error) {
 		if errClass == "" {
 			errClass = "task_failed"
 		}
-		reroute := errClass == "gateway_unreachable" && t.AttemptNo <= t.MaxRetries+3 && q.hasHealthyAlternateLocked(t.Machine, att.Machine)
+		reroute := (errClass == "gateway_unreachable" || errClass == hostHookFailureClass) &&
+			t.AttemptNo <= t.MaxRetries+3 && q.hasHealthyAlternateLocked(t, att.Machine, now)
 		extraRetry := reroute || (errClass == "rate_limited" && t.AttemptNo <= t.MaxRetries+3)
 		shouldRetry := extraRetry || (t.RetriesLeft > 0 && isRetryableErrorClass(errClass))
 		if in.Retryable != nil {
 			shouldRetry = *in.Retryable && (t.RetriesLeft > 0 || extraRetry)
+		}
+		hasRateLimitDelay := errClass == "rate_limited" && in.RetryAfter > 0
+		if shouldRetry && hasRateLimitDelay && in.RetryAfter > q.cfg.RetryMaxDelay && !q.hasHealthyAlternateLocked(t, att.Machine, now) {
+			shouldRetry = false
 		}
 		if shouldRetry {
 			t.NotBefore = nil
@@ -1292,6 +1321,9 @@ func (q *Queue) CompleteAttempt(in CompleteAttemptInput) (*Task, error) {
 					t.RetriesLeft--
 				}
 				delay := ComputeRetryDelay(t.ID, t.AttemptNo, q.cfg.RetryBaseDelay, q.cfg.RetryMaxDelay)
+				if hasRateLimitDelay {
+					delay = max(delay, min(in.RetryAfter, q.cfg.RetryMaxDelay))
+				}
 				readyAt := now.Add(delay)
 				t.NotBefore = &readyAt
 			}
@@ -1312,9 +1344,63 @@ func (q *Queue) CompleteAttempt(in CompleteAttemptInput) (*Task, error) {
 	return cloneTask(t), nil
 }
 
-func (q *Queue) hasHealthyAlternateLocked(requiredMachine, failedMachine string) bool {
+// PendingTodoDetaches returns unfinished unlink requests for attempts that no longer hold the lease.
+func (q *Queue) PendingTodoDetaches() []pendingTodoDetach {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+
+	var pending []pendingTodoDetach
+	for _, t := range q.tasks {
+		todoID := t.TodoID()
+		if todoID == "" {
+			continue
+		}
+		active := isActiveState(t.State)
+		for i, att := range t.Attempts {
+			if !att.TodoDetachPending || (active && i == len(t.Attempts)-1) || att.Machine == "" || att.SessionID == "" {
+				continue
+			}
+			pending = append(pending, pendingTodoDetach{
+				TaskID: t.ID, AttemptNo: att.AttemptNo, TodoID: todoID, MachineID: att.Machine, SessionID: att.SessionID,
+			})
+		}
+	}
+	return pending
+}
+
+// SetAttemptTodoDetachPending saves whether the attempt's to-do link still needs to be removed.
+func (q *Queue) SetAttemptTodoDetachPending(taskID string, attemptNo int, pending bool) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	t, ok := q.tasks[taskID]
+	if !ok {
+		return ErrTaskNotFound
+	}
+	for i := range t.Attempts {
+		att := &t.Attempts[i]
+		if att.AttemptNo != attemptNo {
+			continue
+		}
+		prev := att.TodoDetachPending
+		if prev == pending {
+			return nil
+		}
+		att.TodoDetachPending = pending
+		if err := q.saveLocked(); err != nil {
+			att.TodoDetachPending = prev
+			return err
+		}
+		return nil
+	}
+	return ErrStaleAttempt
+}
+
+func (q *Queue) hasHealthyAlternateLocked(t *Task, failedMachine string, now time.Time) bool {
+	cooling := q.coolingHookHostsLocked(now)
+	runtime := effectiveAgentType(t.AgentType)
 	for _, m := range q.machines {
-		if m.Name != failedMachine && m.Online && !m.Degraded && m.MaxSlots > 0 && m.matches(requiredMachine) {
+		if m.Name != failedMachine && m.Online && !m.Degraded && m.MaxSlots > 0 && m.matches(t.Machine) && !cooling[hookHost{m.Name, runtime}] {
 			return true
 		}
 	}

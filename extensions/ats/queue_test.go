@@ -403,6 +403,65 @@ func TestGatewayUnreachableRetriesAreBounded(t *testing.T) {
 	}
 }
 
+func TestRateLimitedRetryUsesResetDelay(t *testing.T) {
+	const maxDelay = time.Minute
+	for _, tc := range []struct {
+		name               string
+		retryAfter         time.Duration
+		alternate          bool
+		machine, wantState string
+		wantDelay          time.Duration
+	}{
+		{name: "no hint", wantState: StateQueued},
+		{name: "negative hint", retryAfter: -time.Minute, wantState: StateQueued},
+		{name: "shorter than backoff", retryAfter: time.Second, wantState: StateQueued},
+		{name: "within cap", retryAfter: 45 * time.Second, wantState: StateQueued, wantDelay: 45 * time.Second},
+		{name: "at cap without alternate", retryAfter: maxDelay, wantState: StateQueued, wantDelay: maxDelay},
+		{name: "over cap without alternate", retryAfter: 8 * time.Hour, wantState: StateFailed},
+		{name: "over cap with alternate", retryAfter: 8 * time.Hour, alternate: true, wantState: StateQueued, wantDelay: maxDelay},
+		{name: "over cap pinned to failing machine", retryAfter: 8 * time.Hour, alternate: true, machine: testMachine, wantState: StateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultQueueConfig()
+			cfg.RetryMaxDelay = maxDelay
+			q := newTestQueue(t, cfg)
+			if tc.alternate {
+				if err := q.SetMachines([]MachineSlot{{Name: testMachine, Online: true, MaxSlots: 1}, {Name: "machine-2", Online: true, MaxSlots: 1}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			task := mustEnqueue(t, q, EnqueueInput{Machine: tc.machine})
+			_, att, err := q.LeaseTask(task.ID, "worker-1", testMachine, testStart)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := q.CompleteAttempt(CompleteAttemptInput{
+				TaskID: task.ID, FenceToken: att.FenceToken, WorkerID: att.WorkerID,
+				Outcome: StateFailed, ErrorClass: "rate_limited", RetryAfter: tc.retryAfter, Now: testStart,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State != tc.wantState || got.FailureReason != "rate_limited" || got.RetriesLeft != task.RetriesLeft {
+				t.Fatalf("state=%s reason=%s retries=%d, want %s rate_limited with %d retries left", got.State, got.FailureReason, got.RetriesLeft, tc.wantState, task.RetriesLeft)
+			}
+			if tc.wantState == StateFailed {
+				if got.NotBefore != nil || got.FinishedAt == nil || !got.FinishedAt.Equal(testStart) {
+					t.Fatalf("terminal rate limit: not_before=%v finished_at=%v", got.NotBefore, got.FinishedAt)
+				}
+				return
+			}
+			wantDelay := tc.wantDelay
+			if wantDelay == 0 {
+				wantDelay = ComputeRetryDelay(task.ID, att.AttemptNo, cfg.RetryBaseDelay, maxDelay)
+			}
+			if want := testStart.Add(wantDelay); got.NotBefore == nil || !got.NotBefore.Equal(want) {
+				t.Fatalf("not_before=%v, want %v", got.NotBefore, want)
+			}
+		})
+	}
+}
+
 func TestRetryDelayIsDeterministicAndGrows(t *testing.T) {
 	base, most := 5*time.Second, 10*time.Minute
 	d1 := ComputeRetryDelay("task_42", 1, base, most)
@@ -622,6 +681,38 @@ func TestPruneDropsOldFinishedTasksOnly(t *testing.T) {
 		if _, err := q.GetTask(id); err != nil {
 			t.Fatalf("a task that must stay is gone: %v", err)
 		}
+	}
+}
+
+func TestPendingTodoDetachSkipsActiveAttemptAndRollsBackOnSaveError(t *testing.T) {
+	q := newTestQueue(t, DefaultQueueConfig())
+	task := mustEnqueue(t, q, EnqueueInput{Labels: map[string]string{PersonaTodoLabel: "todo_1"}})
+	_, att, err := q.LeaseTask(task.ID, "worker", testMachine, testStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.UpdateExec(task.ID, att.FenceToken, testStart, func(e *Execution) {
+		e.SessionID = "session-1"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.SetAttemptTodoDetachPending(task.ID, att.AttemptNo, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.PendingTodoDetaches(); len(got) != 0 {
+		t.Fatalf("active attempt eligible for detach: %+v", got)
+	}
+	if _, err := q.CancelTask(task.ID, testStart); err != nil {
+		t.Fatal(err)
+	}
+
+	q.dataFile = filepath.Join(t.TempDir(), "missing", "queue.json")
+	if err := q.SetAttemptTodoDetachPending(task.ID, att.AttemptNo, false); err == nil {
+		t.Fatal("expected queue save to fail")
+	}
+	want := pendingTodoDetach{TaskID: task.ID, AttemptNo: att.AttemptNo, TodoID: "todo_1", MachineID: testMachine, SessionID: "session-1"}
+	if got := q.PendingTodoDetaches(); len(got) != 1 || got[0] != want {
+		t.Fatalf("pending detaches after save failure: %+v, want %+v", got, want)
 	}
 }
 

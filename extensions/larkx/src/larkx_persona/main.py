@@ -106,6 +106,7 @@ class Plugin:
             self.connector.alarm_join_button = (config.get("alarm_join_button") or "").strip()
             self.connector.alarm_dedup_minutes = max(0, config.get("alarm_dedup_minutes", 30))
             self.connector.alarm_poll_seconds = max(20, min(600, config.get("alarm_poll_seconds", 60)))
+            self.connector.private_dirs = (data_dir,)
             self.connector.start()
         return {"protocol": PROTOCOL, "id": self.manifest["id"], "version": self.manifest["version"], "contributes": self.manifest["contributes"]}
 

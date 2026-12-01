@@ -4,11 +4,11 @@
 
 This extension (id `onepassword`) connects Persona to your 1Password vaults, either those you grant to a 1Password [service account](https://developer.1password.com/docs/service-accounts/) or those of the account the [1Password CLI](https://developer.1password.com/docs/cli/) (`op`) is signed in to on one of your computers. The assistant gets three read-only tools: the vaults it can read, item search by title, tag or website, and one item's fields with each field's `op://` [secret reference](https://developer.1password.com/docs/cli/secret-reference-syntax/). No tool returns a secret value, and the query tools never change your vaults. Phone-approved storage is a separate manager-owned flow, described below. It is also Persona's secret provider for `op://` references: when one of Persona's settings holds a reference, or you approve handing one to an Agent run, Persona's manager asks this extension for the value.
 
-This page describes version 0.4.0. When the manifest shown in the install preview disagrees with this page, the manifest wins.
+This page describes version 0.4.6. When the manifest shown in the install preview disagrees with this page, the manifest wins.
 
 | Extension point | Contribution | Behavior |
 | --- | --- | --- |
-| `connectors` | `onepassword` (1Password) | Capabilities `status` and `tools`; no actions, no Inbox. No `agent_tools`: only the assistant gets the tools, not coding agents. |
+| `connectors` | `onepassword` (1Password) | Capabilities `status` and `tools`; no actions, no Inbox. Exposes read-only metadata tools (`onepassword_vaults`, `onepassword_search`, `onepassword_item`) via `agent_tools` to both the assistant and verified coding agents, never returning values and never triggering desktop approval prompts. |
 | `ui` | `connection` (连接, `extension_page`) | The connection page, a row in the extension's details. |
 | `secret_providers` | `vault` (1Password, scheme `op`) | Describes and resolves `op://` references for Persona's manager; see [Secret provider](#secret-provider). |
 
@@ -126,9 +126,9 @@ The page is drawn in English, Japanese and Simplified Chinese, following the app
 
 Since 0.3.1 the extension keeps 1Password's metadata in its own memory, for both connections (the service account and `op` on a computer):
 
-- **What**: the vault list, each vault's item overviews and each item's field structure, as the extension keeps them anyway: names, IDs, categories, tags, cleaned websites, field names, types, sections and `op://` references. Never a value, a note or a one-time code: those are dropped before anything is kept (on the computer, for `op`). A field or section name that held a value is kept scrubbed, beside a keyed hash of the original (the key is random and lives only in the process), so a reference that spells it out still finds it and its description never shows the value. Nothing is written to disk.
+- **What**: the vault list, each vault's item overviews and each item's field structure, as the extension keeps them anyway: names, IDs, categories, tags, cleaned websites, field names, types, sections and `op://` references. Never a value, a note or a one-time code: those are dropped before anything is kept (on the computer, for `op`). A field or section name that held a value is kept scrubbed, beside a keyed hash of the original (the key is random and kept with the metadata in the Hub-sealed record), so a reference that spells it out still finds it and its description never shows the value. Since 0.4.5 a bounded metadata snapshot (at most 512 KiB, up to 128 item lists and 128 item structures) is kept through the existing Hub-encrypted connector secret store; no plaintext metadata file is written. Oldest item entries are evicted first when the byte limit is reached; the vault list is retained if it fits. The record contains no field values, service-account token, CLI session or errors.
 - **For how long**: 5 minutes from when it was asked for. Within them, a describe, a search, a vault list or an item look answers from memory: describing a reference again, or another field of an item already read, makes no request. A vault, item or field named that a kept answer lacks is looked up again once when that answer is older than 30 seconds (it may have just been made). The connection page asks for the vault list afresh each time it is drawn.
-- **Emptied**: when the program starts, which the hub does whenever the token, the computer or a setting changes, or the extension is upgraded or switched on again; and by **Check again** on the connection page (except while the rate limit holds). A read that was under way when it was emptied keeps nothing it got.
+- **Restored and cleared**: a program or Hub restart restores the same source's sealed metadata and its original acquisition times before ordinary reads can run. Changing the selected computer or service-account token, **Check again** on the connection page (except while the rate limit holds), and a successful phone-approved write clear it. Corrupt or unsupported records are discarded. Reads already under way cannot refill a cleared cache; saves and clears are serialized. A Hub storage failure is reported without prompting the provider or replacing an unread record.
 - **Under the rate limit** (the 10 minutes after 1Password refused for it, ended early only by a request that succeeds, such as a resolve): reads answer from what is kept, however old, and ask 1Password nothing; one that finds nothing kept answers the limit at once. A refresh or a second look that 1Password refuses for the limit answers with what was kept, which stays. The connection page then shows the limit above the vaults it kept, never **Connected**.
 - **Never for values**: `secrets.resolve` asks 1Password every time. Persona's manager keeps a resolved model provider key for 10 minutes on its own side (Persona's `docs/extensions/secret-providers.md`, "Launcher keys"); the extension keeps none.
 
@@ -158,7 +158,13 @@ metadata and local field-file paths:
 ```
 
 For an update use `operation: "edit"`, stable vault/item IDs and fields, omitting category/title. Create categories:
-`LOGIN`, `PASSWORD`, `SECURE_NOTE`, `API_CREDENTIAL`, `SERVER`, `DATABASE`. Types: `STRING`, `CONCEALED` (default).
+`LOGIN`, `PASSWORD`, `SECURE_NOTE`, `API_CREDENTIAL`, `SERVER`, `DATABASE`. Types: `STRING`, `CONCEALED` (default),
+`OTP` (one-time password: accepts a raw base32 secret, wrapped into `otpauth://totp/...`, or an `otpauth://` URI, and
+writes a native 1Password OTP field with a `TOTP_` field ID; converting a field to `OTP` gives it a new ID, so use
+the returned reference, and the write fails unless the saved field reads back as `OTP` with a live code). On `LOGIN` items, `username` and `password` write to 1Password's built-in
+`USERNAME`/`PASSWORD` fields instead of creating duplicate custom fields. On `edit`, a field may set `"delete": true`
+(without `type` or `file`) to remove an existing field, or omit `file` with an explicit `type` (such as `"OTP"`) to
+convert an existing field's type in place inside the resident node.
 Private regular files only (0600; no symlinks), UTF-8 text values of 1–16384 bytes, at most 16 fields. Delete source
 files after the command returns. The metadata manifest can also come from stdin (`--from-file -`). Never put values
 in JSON arguments or shell commands. The CLI reads field files only after approval and seals them to the resident
@@ -167,11 +173,13 @@ node's one-use, two-minute HPKE key. Manager/hub/extension relay ciphertext; onl
 The phone/web card identifies create/edit, vault, item, field names, Agent and source computer. No value or source
 path is shown. Only an explicit card approval authorizes the write; no Always rule applies. Commit consumes the key
 and binds it to the approved target and source identity. `op item create` and `op item edit` receive JSON on stdin,
-never field values in argv. The answer is only `{references:{field:"op://vault-id/item-id/field-id"}}`. Raw op output
+never field values in argv. The answer is only `{references:{field:"op://vault-id/item-id/field-id"}}` (plus `deleted`
+when fields are removed). Raw op output
 and error text never leave the write path. Inspect item metadata before retrying an uncertain result.
 
-Login updates are refused because CLI JSON template editing can overwrite passkeys. Sectioned/ambiguous fields,
-attachments and documents are also refused; unrelated fields, metadata and version remain in the node's template.
+Items with passkeys, attachments or documents are refused because CLI JSON template editing cannot safely preserve them;
+passkey-free `LOGIN` items may be edited. Sectioned/ambiguous fields are also refused; unrelated fields, metadata and
+version remain in the node's template.
 Writes through service-account mode are not implemented in this release: storage requires a configured resident op
 node, and never falls back to another authentication method. Existing service-account metadata reads/resolution stay
 available.
@@ -184,6 +192,23 @@ with `op whoami` after five minutes of inactivity and discards all output. It st
 its observed 12-hour window; it never changes lock settings or approves prompts. The App locking, a process restart,
 or an already older authorization can still require a new desktop approval. A lock may make one background refresh
 ask for authorization; failed refreshes are not retried until a foreground call succeeds.
+
+### Authorized once, never prompted on everyday asks
+
+Because the authorization lapses (above), an everyday ask that has an earlier answer to fall back on never runs an `op`
+command that could prompt (nwverse/persona#17636). Such an ask is *quiet*: the program on the computer first runs
+`op whoami`, which never prompts and answers the account only while the authorization holds, and when it does not it
+answers `locked` at once instead of showing a prompt nobody answers.
+
+- **Values**: Persona keeps a launcher's key and an extension's secret sealed once resolved and never asks again for
+  them; when it asks again for a value it may have changed (after a phone-approved write) it sends `quiet: true`, and
+  the extension answers `not_signed_in` at once while `op` is not authorized, so Persona keeps using the value it has.
+- **Words** (`secrets.describe`) are always quiet: they never prompt. While `op` is not authorized and nothing about the
+  item is kept here, the answer is `not_signed_in`, so Persona keeps no words made from the reference alone and shows
+  the reference; Persona keeps the words it got, sealed, so this happens at most until the first authorized look.
+- **Vault tools** (`onepassword_vaults`, `onepassword_search`, `onepassword_item`): always quiet, even on a cold cache miss or right after a phone-approved write clears metadata. When `op` is not authorized, cached metadata answers if available; otherwise the tool fails fast with `locked` and never prompts the desktop app.
+- **Phone-approved writes** (`secrets.store`): both `describe` and `commit` check `op whoami` first inside the resident node. When 1Password is locked or CLI authorization has lapsed, they fail fast with `locked` without triggering an unattended desktop approval prompt or waiting for a timeout, and raw `op` stderr never leaves the write path.
+- Only an ask explicitly initiated for a fresh connection check (the connection page's **Check again**) or an uncached first secret value resolution (`secrets.resolve` without `quiet`) may ask the user to authorize `op`.
 
 The Mac setting is **1Password › Settings › Security › Auto-lock**, including **Lock after the device is idle for**;
 lock-on-sleep/screensaver/user-switch and administrator policies can also apply. These are distinct from CLI idle

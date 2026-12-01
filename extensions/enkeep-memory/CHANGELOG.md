@@ -1,5 +1,137 @@
 # enkeep-memory changelog
 
+## 0.5.2
+
+- **O(1)-RAM storage, event-log rotation, and hot/cold state tiering.**
+  - Upgraded `events.jsonl` to `EventPatch` delta records (`v: 2`) with buffered streaming appends, automatic 16 MiB
+    gzip archival into `events-archive/` (with 12-month / 256 MiB retention pruning), and O(line) streaming `Replay`
+    and `RewriteEvents` so `Forget` and recovery never read full event logs into memory.
+  - Replaced whole-buffer `state.json` serialization and full `State.Clone()` snapshots with streaming `json.Encoder`
+    atomic saves and Copy-on-Write read projections (`ReadProjection` + `MutateEntry`) while keeping on-disk JSON
+    format 100% compatible.
+  - Added `enkeep-memory compact-state` (with `-dry-run`, `-as-of`, and atomic reversible backup) to separate hot
+    `state.json` from on-demand `done-index.jsonl` and cold `archive/` segments (`digests`, `rejections`, `digs`,
+    `run-reports`, `proposals`, `items`, `entries-cold.jsonl`, and legacy v3 memory backups) with full `Forget`
+    scrubbing across all cold archives.
+  - Added process-level Go memory guardrails (`GOMEMLIMIT` + `GOGC=50`, cgroup-aware soft limits, and cooldown-throttled
+    coarse-grained memory reclamation).
+- **12-stage checkpointed weekly engine, lock decoupling, and concurrency optimizations.**
+  - Replaced the single-shot locked weekly pass with a 12-stage + batch checkpoint state machine
+    (`weekly-checkpoint.json`, `S01_items_age` through `S12_synth_post_weekly` including `S12a_synth`,
+    `S12b_ledger_map`, and `S12c_portrait_refresh`). Each stage/batch commits atomically in order
+    (`FlushEvents` → streaming `Save state.json` → `weekly-checkpoint.json`), resuming exact remaining stages and
+    batches after any crash or restart—including the `S11`→`S12` boundary so `portrait.Refresh` is never skipped.
+  - Introduced a dedicated background write mutex (`runMu`) to strictly serialize background passes (`RunDaily`,
+    `RunWeekly`, `RunFast`, `RunSynth`, `Forget`, `Revalidate`) while releasing the store lock across all HTTP model
+    calls and KB RPCs so foreground UI, `memory.entries`, and explicit tools stay responsive. Merged redundant full
+    `settleAll` scans into targeted `settleSubset` updates.
+  - Accelerated weekly bottlenecks: `mergeClasses` excludes `Dormant` classes, skips unchanged groups via deterministic
+    `State.MergeGroupSigs` SHA-256 signatures, and executes with `<= 4` workers (checkpointing every 5 batches);
+    `reviewImpact` runs with `<= 4` workers (checkpointing every 10 batches); `reconcile` deduplicates `Done` refs,
+    skips non-KB prefixes, queries `kb.get` with 4-way concurrency while strictly protecting memory against transient
+    RPC/timeout errors, and invokes a single streaming `forget`; `autoApply` retains per-proposal WAL durability while
+    batching `state.json` saves every 10 proposals; `kb.forgotten` bursts coalesce over a 5-second debounce window.
+- **Operational pause controls and runtime observability (zero new permissions).**
+  - Relaxed `daily_at` and `weekly_at` regexes to accept `""` (disable automatic scheduling) and added
+    `pause_background` (default `false`) to pause all automatic background scheduling and cleanly checkpoint-pause
+    running passes at the next safe batch boundary while keeping `memory.entries`, UI, manual actions, and explicit
+    on-demand tools 100% available.
+  - Added process memory (`VmRSS`, `VmHWM`, `VmSwap`, `HeapAlloc`, `HeapInuse`, `GOMEMLIMIT`/`GOGC`), hot/cold file
+    size metrics, threshold alerts (`events > 32/64 MiB`, `state > 110/150 MiB`, `VmRSS > 85% softLimit`), weekly
+    checkpoint progress, and pause banners to `enkeep-memory-health`, `enkeep_rerun_status`, and structured per-stage
+    / 5-minute heartbeat logs.
+
+## 0.4.3
+
+- **The hub reads the memory again.** `memory.entries` answers the hub only what it uses: the standing set and the
+  active entries (candidate and dormant ones are dropped by the hub anyway), at most 25,000, cut in the page order past
+  that. With 50,192 entries the pool needed 251 pages of 200; the hub reads at most 250 and threw the whole read away,
+  so no entry of this extension reached a conversation's standing memory or a recall. The standing set, its order and
+  every answered entry are unchanged; `enkeep_rerun_status` reports how many entries were left out and why.
+
+## 0.4.2
+
+- **Faster `memory.entries` paging.** The sorted page pool and its counts are cached per published state snapshot and
+  warmed in the background after each publish, so later pages no longer rescan, re-rank and re-sort the whole store;
+  quotes are formatted only for the entries on the returned page. Cheap eligibility checks now run before the
+  hot-slot and ops-runbook regexes, the cold-start path is skipped once profile, principle and contract sections are
+  all present, and the fast pass saves `state.json` only when something changed. Output, ordering and memory
+  semantics are unchanged.
+
+## 0.4.1
+
+- **Profile isolation.** Sensitive `profile:cat:*` sections hold only the user's own records; people-facet records stay
+  on the person's card. The world section leads with the user's own facts, and people cards and world relation lines
+  between other contacts are capped at one line per person and two in total. `LOW_CONFIDENCE` entries and
+  single-sighting `one_off` persona entries no longer reach the profile (the user's own entries are exempt). A
+  work-method pattern keeps a stored category only while payload-first rules still find it, so bookkeeping is no
+  longer read as personal finance.
+- **Compact 4/8/16 KB standing set.** Section shares are now 22/43/35 with elastic profile/principle growth (at most
+  25%/47%), shorter `[画]`/`[原]`/`[硬]` tags, compact two-pole principles, and clustering of near-duplicate cold-start
+  lines. The `resident_bytes` maximum is raised to 16384.
+- **migrate-v04 Phase 1 and graph clean-ups.** Stable persona entries flagged `LOW_CONFIDENCE` and seen once are
+  demoted to candidate; known `legal_id` false positives on non-work facets are cleared while real labels are kept.
+  Person nodes whose name ends in a software/service suffix are merged into the matching project/system node or
+  retyped (reversible via Unmerge).
+
+## 0.4.0
+
+- **Four-tier source authority, six memory classes, and payload-first privacy (`daily/19`).**
+  - Introduced four-tier source authority (`T0`–`T3`), six `MemoryClass` categories, `OriginAssistantNote` (demoting
+    assistant reflection notes from standing privilege), `IsTrueUserOwned` as the single source of truth for user
+    ownership, and `ClassifyOpsRunbook` for separating operational runbooks from standing memory.
+  - Switched sensitivity tagging to payload-first classification (`PayloadCategories`), added cron boilerplate
+    pre-cleaning, removed legacy `rules_merge.*` and `Handwritten` standing privilege, and upgraded the daily
+    extraction prompt to `daily/19`.
+- **Entity governance, reversible graph resolution, and dual-lifecycle decay.**
+  - Added entity governance with prefix stripping, undirected `collaborates_with` relations, and sunsetting of
+    `about`/`same_circle`.
+  - Added reversible Tier 1/Tier 2 graph resolution (`resolve.go`) requiring strong naming/alias evidence with bounded
+    Tier 2 candidate pairs (`tier2MaxPairs=240`), plus dual-lifecycle decay for transient status (14/30d) and ops
+    runbooks (45/60d).
+- **L1 profile & contract synthesis, 4 KB three-section standing, and `state.json`-SSOT sensitive profile sections.**
+  - Added L1 event-shell stripping, `KindProfileCore`/`SyncProfileCore`, pre-routed chunked `SyncContracts`
+    (`<=35` candidates/batch, `contractMaxTokens=12000`) eliminating `max_tokens` JSON truncation, and structured
+    `Poles` tension reconciliation (`Reconcile`).
+  - Adopted a three-section + hot-slot 4 KB standing layout with clean blank-user cold-start fallback, and enforced
+    `state.json` as the single source of truth for profile sensitive sections—excluding `ops_runbook` entries and
+    tightening cross-word regexes with gender-neutral wording.
+- **Production migration CLI and review-bundle exporter.**
+  - Added `migrate-v04` for reversible in-place migration (Phase 0 atomic SHA-256 backup & byte-exact `-rollback`,
+    Phase 1 deterministic clean, Phase 2 rate-limited Haiku resolution/audit/routing, Phase 3 L1 & profile rebuild)
+    and `review-bundle` for exporting the 6-deliverable review package (PRs #1324, #1325, #1326, #1327, #1332, #1383,
+    #1396).
+
+## 0.3.0
+
+- **Unified principle & contract aggregation architecture (L1).**
+  - Refactored `internal/overview` into unified L1 cognitive principles (`judgement`/`workflow`/`persona`) and
+    collaboration contracts (`interaction`/`tools` via `SyncContracts`), grounded in deduplicated first-person user
+    quotes (`overview/3`), fixed cross-scene and quote-dedup evidence gates, counter-example search without `Choice`
+    bias (capturing `Exception` and `Poles`), `Rooted` protection, and subject-ownership privacy tagging.
+  - Added online per-contract violation recurrence counts and per-100-decision-cards recurrence rates to
+    `enkeep_overview_status(from, to, query)` with no hardcoded rule names or new manifest permissions.
+- **Verbatim pass-through for user-confirmed rules and three-bucket standing selection.**
+  - User-owned rules (`handwritten`, `self_report`, user-edited) pass through verbatim with intact exceptions into
+    standing (`4096 B`) and `memory.entries` Page 1 (`rank >= 820`, enriched occasion/tool subjects) rather than being
+    rewritten by L1; L1 focuses on synthesizing new principles and contracts from scattered behavioral events and
+    transferring cross-event `Hard`/`Polarity` signals.
+  - Three-bucket standing outlet: Bucket 0 Hot Slot (`Pinned`, Fast-Path `fast_hot:<day>` TTL 7d, and post-L1
+    unabsorbed high-certainty rules), Bucket 1 Contracts (80%, two-pass anti-monopoly polarity/group caps), and
+    Bucket 2 Principles (20%, unified leverage score). Removed legacy `PatternShare=0.25`, `spillFloor=50`, and
+    single-entry L0 90–99 hard-rule bidding.
+- **Deterministic L0 pre-cleaning and high-purity 1-hop entity skeleton expansion.**
+  - Added deterministic boilerplate/template stripping (`internal/relay`, `internal/curate/preclean.go`) and S3 agent
+    facet scoping before L0 extraction.
+  - Added high-purity 1-hop structural entity skeleton expansion (`internal/recall/expand.go`: whole-word ASCII
+    matching `>= 3` chars, generic noun stoplist, shared-hub `depends_on` fan-in pruning), entity-anchored rule
+    recall floor (`rank 750–891`), Chinese slug / T2 project block fixes, and enriched subjects on non-standing L1
+    patterns for `decisions_query`.
+- **Anti-overfit evaluation suite (`hardeval`).**
+  - Added time-clean multi-checkpoint `hardeval l1-rebuild`, `-overview-dir`, `decisions-query-sim` real hub Page-1
+    tag simulation, cross-pass semantic deduplication and entity-fact priority in two-layer recall, and multi-window
+    non-overlapping holdout / entity-ablation extraction.
+
 ## 0.2.7
 
 - **Read assistant structured ledger (`S12/ledger`) and sent-as-user provenance (`S13/sent`).** The manifest now requests
